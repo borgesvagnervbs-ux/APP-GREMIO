@@ -565,6 +565,55 @@ export function fdExtras(list: FdMatch[]): Map<string, { round: string | null; r
   return m;
 }
 
+// ---------- Escudos guardados no nosso próprio Supabase ----------
+// Os escudos da ESPN e do football-data nem sempre abrem no celular do torcedor. Por isso o coletor
+// copia cada escudo (uma vez só) para o Storage do Supabase (pasta pública "escudos") e grava no banco
+// o endereço da cópia, que o app sempre consegue abrir.
+export function crestKey(url: string): string | null {
+  const espn = url.match(/espncdn\.com\/.*teamlogos\/soccer\/\d+\/(\d+)\.png/i);
+  if (espn) return `espn-${espn[1]}.png`;
+  const fd = url.match(/crests\.football-data\.org\/(\w+)\.(png|svg)/i);
+  if (fd) return `fd-${fd[1]}.${fd[2].toLowerCase()}`;
+  return null;
+}
+async function mirrorCrests(env: Env, rep: Report, urls: (string | null | undefined)[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const base = env.SUPABASE_URL.replace(/\/$/, "") + "/storage/v1";
+  const h = { apikey: env.SUPABASE_SERVICE_ROLE_KEY, authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}` };
+  const pub = (k: string) => `${base}/object/public/escudos/${k}`;
+  const want = [...new Set(urls.filter((u): u is string => !!u && !u.includes("/storage/v1/")))];
+  if (!want.length) return out;
+  let have = new Set<string>();
+  try {
+    const r = await fetch(`${base}/object/list/escudos`, { method: "POST", headers: { ...h, "content-type": "application/json" }, body: JSON.stringify({ prefix: "", limit: 1000 }) });
+    if (r.ok) have = new Set(((await r.json()) as { name: string }[]).map((x) => x.name));
+  } catch { /* segue sem a lista */ }
+  let copied = 0;
+  for (const url of want) {
+    const k = crestKey(url);
+    if (!k) continue;
+    if (have.has(k)) { out.set(url, pub(k)); continue; }
+    if (copied >= 40) continue; // o resto fica para a próxima execução
+    try {
+      // da ESPN pega uma versão pequena (96 px), mais leve para o celular
+      const src = k.startsWith("espn-") ? `https://a.espncdn.com/combiner/i?img=${encodeURIComponent(new URL(url).pathname)}&w=96&h=96` : url;
+      let img = await fetch(src, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(10000) });
+      if (!img.ok && src !== url) img = await fetch(url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(10000) });
+      if (!img.ok) throw new Error(`HTTP ${img.status}`);
+      const body = new Uint8Array(await img.arrayBuffer());
+      const type = k.endsWith(".svg") ? "image/svg+xml" : "image/png";
+      const up = await fetch(`${base}/object/escudos/${k}`, { method: "POST", headers: { ...h, "content-type": type, "x-upsert": "true", "cache-control": "max-age=604800" }, body });
+      if (!up.ok) throw new Error(`Storage ${up.status} ${(await up.text()).slice(0, 120)}`);
+      out.set(url, pub(k)); copied++;
+    } catch (e) { rep.avisos.push(`Escudo ${k}: ${(e as Error).message}`); }
+  }
+  return out;
+}
+/** Troca o endereço dos escudos pela cópia guardada (quando existe). */
+function applyMirror<T extends Record<string, unknown>>(rows: T[], fields: string[], m: Map<string, string>) {
+  for (const r of rows) for (const f of fields) { const u = r[f] as string | null; if (u && m.has(u)) (r as Record<string, unknown>)[f] = m.get(u); }
+}
+
 async function collectMatches(env: Env, rep: Report, now: Date) {
   const espnH = { "user-agent": UA, accept: "application/json" };
   // 3a. calendário e resultados da temporada, por campeonato
@@ -594,6 +643,7 @@ async function collectMatches(env: Env, rep: Report, now: Date) {
   }
   for (const r of unique) if (!("referee" in r)) Object.assign(r, { referee: null });
   if (!unique.length) { rep.jogos = "nenhum jogo encontrado"; return; }
+  applyMirror(unique, ["home_logo", "away_logo"], await mirrorCrests(env, rep, unique.flatMap((r) => [r.home_logo, r.away_logo])));
   await db(env).upsert("matches", unique);
   await db(env).del("matches", `id=not.in.(${unique.map((r) => r.id).join(",")})`); // tira jogos que não existem mais na fonte
   rep.jogos = `${unique.length} jogos`;
@@ -622,7 +672,9 @@ async function collectMatches(env: Env, rep: Report, now: Date) {
   try {
     const st = await getJson<{ standings: { type: string; table: FdRow[] }[] }>("https://api.football-data.org/v4/competitions/BSA/standings", { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
     const total = st.standings.find((s) => s.type === "TOTAL")?.table ?? [];
-    await db(env).upsert("standings", total.map(standingRow), "position");
+    const srows = total.map(standingRow);
+    applyMirror(srows, ["crest"], await mirrorCrests(env, rep, srows.map((r) => r.crest)));
+    await db(env).upsert("standings", srows, "position");
     rep.jogos += `, tabela com ${total.length} times`;
   } catch (e) { rep.jogos += ", ERRO na tabela: " + (e as Error).message; }
 }
@@ -668,6 +720,7 @@ async function collectOtherStandings(env: Env, rep: Report, now: Date) {
       }
       const rows = espnStandingRows(lg.name, st);
       if (!rows.some((r) => r.is_gremio)) continue; // o Grêmio não jogou esse campeonato neste ano
+      applyMirror(rows, ["crest"], await mirrorCrests(env, rep, rows.map((r) => r.crest as string | null)));
       await db(env).del("standings_groups", `competition=eq.${encodeURIComponent(lg.name)}`);
       await db(env).upsert("standings_groups", rows, "competition,grp,position");
       rep.jogos += `, ${lg.name}: ${rows.length} times`;

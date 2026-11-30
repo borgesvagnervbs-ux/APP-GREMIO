@@ -44,6 +44,8 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], initial: T, ev
 }
 
 // ---------- cabeçalho tricolor ----------
+/** Logo do app (G 360), guardada dentro do app. */
+export const APP_LOGO = require("../../assets/logo.png");
 /** Faixa com as três cores, lado a lado: azul, branco e preto. */
 export function StripeBand({ height = 8 }: { height?: number }) {
   return <View style={{ flexDirection: "row", height }}>{[BRAND.blue, BRAND.white, BRAND.black].map((c) => <View key={c} style={{ flex: 1, backgroundColor: c }} />)}</View>;
@@ -61,7 +63,7 @@ export function Header({ title, subtitle, right, children }: { title: string; su
     <View>
       <View style={[s.row, { alignItems: "stretch", minHeight: ins.top + 96 }]}>
         <View style={[s.col, { backgroundColor: BRAND.blue, paddingTop: ins.top + 10 }]}>
-          <View style={[s.crestBox, { width: 40, height: 40, borderRadius: 20 }]}><Crest size={30} /></View>
+          <RNImage source={APP_LOGO} style={{ width: 44, height: 44, borderRadius: 10 }} resizeMode="cover" accessibilityLabel="Logo G 360" />
           <Text style={[s.h3, { color: "#fff", textAlign: "center", fontSize: 16, lineHeight: 18 }]} numberOfLines={2}>{title}</Text>
         </View>
         <View style={[s.col, { backgroundColor: BRAND.white, paddingTop: ins.top + 10 }]}>
@@ -264,10 +266,19 @@ export function LiveBanner({ item, src, onPress }: { item: Item; src?: Source; o
   );
 }
 
+/** Escudo do time: primeiro o guardado no app, depois o da internet; se não abrir, mostra as iniciais. */
 function TeamCrest({ uri, team }: { uri: string | null; team?: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [uri]);
   const local = team ? localCrest(team) : null;
   if (local) return <RNImage source={local} style={{ width: 28, height: 28 }} resizeMode="contain" />;
-  return uri ? <Image source={{ uri }} style={{ width: 28, height: 28 }} contentFit="contain" /> : <View style={{ width: 28, height: 28 }} />;
+  if (uri && !failed) return <RNImage source={{ uri }} style={{ width: 28, height: 28 }} resizeMode="contain" onError={() => setFailed(true)} accessibilityLabel={team ? `Escudo do ${team}` : undefined} />;
+  const ini = (team ?? "").replace(/[^A-Za-zÀ-ú ]/g, "").split(" ").filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+  return (
+    <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: BRAND.blue, alignItems: "center", justifyContent: "center" }}>
+      <Text style={{ color: "#fff", fontSize: 11, fontWeight: "800" }}>{ini || "?"}</Text>
+    </View>
+  );
 }
 
 export function venueText(m: Match): string | null {
