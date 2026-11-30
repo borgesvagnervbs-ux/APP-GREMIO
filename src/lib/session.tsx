@@ -3,6 +3,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { Session } from "@supabase/supabase-js";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { Prefs } from "./data";
+import { syncPush } from "./push";
 import { supabase } from "./supabase";
 
 type Mode = "loading" | "out" | "guest" | "user";
@@ -82,6 +83,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       });
       if (error) throw new Error(error.message);
     } else await setJSON(K.prefs, p);
+    syncPush(p).catch(() => {}); // notificações acompanham as novas escolhas
   }, [mode, session, name]);
 
   const toggleReminder = useCallback(async (itemId: string) => {

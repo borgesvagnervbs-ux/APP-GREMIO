@@ -1,6 +1,6 @@
 import { supabase } from "./supabase";
 
-export type Source = { id: string; kind: "site" | "canal"; name: string; rank: number; yt_subscribers: number | null };
+export type Source = { id: string; kind: "site" | "canal"; name: string; rank: number; yt_subscribers: number | null; custom?: boolean; domain?: string | null };
 export type Item = {
   id: string; source_id: string; kind: "noticia" | "video" | "live";
   title: string; url: string; image_url: string | null; summary: string | null;
@@ -15,12 +15,16 @@ export type Match = {
   details?: MatchDetails | null;
   /** Versão leve dos detalhes, usada nas estatísticas (sem escalações). */
   events?: MatchEvent[] | null; stats?: { home: TeamStats | null; away: TeamStats | null } | null;
+  /** Situação ao vivo (minuto, intervalo), atualizada a cada minuto durante o jogo. */
+  live?: LiveInfo | null;
 };
-export type MatchEvent = { min: string; side: "home" | "away"; type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido"; player: string; other?: string | null };
+export type LiveInfo = { clock: string | null; period: number | null; state: string | null; done: boolean; at: string };
+export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
+export type MatchEvent = { min: string; side: "home" | "away" | null; type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType; player: string; other?: string | null };
 export type Player = { n: string | null; name: string; pos: string; in?: string | null; out?: string | null; goals?: number; card?: "amarelo" | "vermelho" | null };
 export type Lineup = { team: string; formation: string | null; starters: Player[]; bench: Player[] };
 export type TeamStats = Partial<Record<"possessionPct" | "totalShots" | "shotsOnTarget" | "wonCorners" | "foulsCommitted" | "yellowCards" | "redCards" | "offsides" | "saves" | "accuratePasses" | "totalPasses", number>>;
-export type MatchDetails = { v?: number; events: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null }; attendance: number | null; stats?: { home: TeamStats | null; away: TeamStats | null } | null };
+export type MatchDetails = { v?: number; events: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null }; attendance: number | null; stats?: { home: TeamStats | null; away: TeamStats | null } | null; live?: LiveInfo };
 export type Standing = {
   position: number; team: string; crest: string | null; played: number; won: number; draw: number;
   lost: number; points: number; goal_diff: number; is_gremio: boolean;
@@ -37,7 +41,7 @@ function check<T>(r: { data: T | null; error: { message: string } | null }): T {
 }
 
 export async function getSources(): Promise<Source[]> {
-  return check(await supabase.from("sources").select("id,kind,name,rank,yt_subscribers").order("kind").order("rank"));
+  return check(await supabase.from("sources").select("id,kind,name,rank,yt_subscribers,custom,domain").order("kind").order("rank"));
 }
 
 /** Sites e canais que só falam do Grêmio: tudo deles vale. */
@@ -91,7 +95,7 @@ export async function getLives(channels: string[]): Promise<Item[]> {
 
 const MATCH_COLS = "id,competition,round,home_team,away_team,home_logo,away_logo,kickoff_at,venue,city,note,referee,status,home_goals,away_goals";
 export async function getMatches(): Promise<Match[]> {
-  const r = await supabase.from("matches").select(`${MATCH_COLS},events:details->events,stats:details->stats`).order("kickoff_at");
+  const r = await supabase.from("matches").select(`${MATCH_COLS},events:details->events,stats:details->stats,live:details->live`).order("kickoff_at");
   return check(r as unknown as { data: Match[] | null; error: { message: string } | null });
 }
 
@@ -380,3 +384,30 @@ export function duration(s: number | null): string {
 
 export const FINISHED = ["FINISHED", "AWARDED"];
 export const LIVE_MATCH = ["IN_PLAY", "PAUSED", "LIVE"];
+const OFF = ["POSTPONED", "CANCELLED"];
+
+/** Jogo acontecendo agora (com limite de 4 h após o início, caso a situação na fonte demore a mudar). */
+export const isLiveMatch = (m: Match, now = Date.now()) => LIVE_MATCH.includes(m.status) && Date.parse(m.kickoff_at) > now - 4 * 3600_000;
+
+/** O jogo do card "Próximo jogo": o que está ao vivo; senão o próximo que ainda não terminou.
+ *  Assim que o jogo termina (o servidor confere a cada minuto), o card passa para o jogo seguinte. */
+export function nextMatch(list: Match[], now = Date.now()): Match | null {
+  return list.find((m) => isLiveMatch(m, now))
+    ?? list.find((m) => !FINISHED.includes(m.status) && !OFF.includes(m.status) && !LIVE_MATCH.includes(m.status) && Date.parse(m.kickoff_at) > now - 150 * 60_000)
+    ?? null;
+}
+/** Perto do jogo (1 h antes até o fim): o app atualiza a cada 30 segundos. */
+export const nearKickoff = (m: Match | null, now = Date.now()) =>
+  !!m && (isLiveMatch(m, now) || Math.abs(Date.parse(m.kickoff_at) - now) < 60 * 60_000);
+
+// ---------- busca e cadastro de outras fontes ----------
+const FN = "https://wdvsktovaklouzsfrwno.supabase.co/functions/v1/coletor";
+export type Found = { tipo: "site" | "canal"; name: string; domain?: string; channel_id?: string; thumb?: string | null; subs?: number | null; detail?: string | null; exists_id?: string | null };
+export async function callServer<T>(acao: string, body: unknown): Promise<T> {
+  const r = await fetch(`${FN}?acao=${acao}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({ erro: `Erro ${r.status}` }));
+  if (!r.ok || j.erro) throw new Error(j.erro ?? `Erro ${r.status}`);
+  return j as T;
+}
+export const searchSources = (tipo: "site" | "canal", q: string) => callServer<{ resultados: Found[] }>("buscar", { tipo, q }).then((r) => r.resultados);
+export const addSource = (f: Found) => callServer<{ fonte: Source }>("adicionar", f).then((r) => r.fonte);
