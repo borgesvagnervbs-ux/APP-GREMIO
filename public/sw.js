@@ -1,4 +1,4 @@
-// Tricolor em Dia · recebe as notificações (Web Push) e abre o app no lugar certo ao tocar.
+// G360 · recebe as notificações (Web Push) e abre o app no lugar certo ao tocar.
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 
@@ -6,7 +6,7 @@ self.addEventListener("push", (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch { d = { body: e.data ? e.data.text() : "" }; }
   const base = self.registration.scope;
-  e.waitUntil(self.registration.showNotification(d.title || "Tricolor em Dia", {
+  e.waitUntil(self.registration.showNotification(d.title || "G360", {
     body: d.body || "", tag: d.tag || undefined, renotify: !!d.tag,
     icon: base + "icon-192.png", badge: base + "icon-192.png", data: { url: d.url || base },
   }));
