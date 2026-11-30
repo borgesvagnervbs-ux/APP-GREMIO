@@ -78,7 +78,7 @@ export async function enablePush(prefs: Prefs | null, opts: PushOpts): Promise<v
   if (native) {
     let perm = await Notifications.getPermissionsAsync();
     if (!perm.granted) perm = await Notifications.requestPermissionsAsync();
-    if (!perm.granted) throw new Error("As notificações foram bloqueadas. Para liberar, abra Ajustes do celular > Tricolor em Dia > Notificações.");
+    if (!perm.granted) throw new Error("As notificações foram bloqueadas. Para liberar, abra Ajustes do celular > G360 > Notificações.");
     const token = await expoToken();
     await callServer("inscrever", { expo_token: token, sites: prefs?.sites ?? [], channels: prefs?.channels ?? [], opts });
     await AsyncStorage.multiSet([[K_TOKEN, token], [K_OPTS, JSON.stringify(opts)]]).catch(() => {});

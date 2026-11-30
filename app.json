@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "Tricolor em Dia",
+    "name": "G360",
     "slug": "app-gremio",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -29,8 +29,8 @@
       "favicon": "./assets/favicon.png",
       "output": "single",
       "bundler": "metro",
-      "name": "Tricolor em Dia",
-      "shortName": "Tricolor",
+      "name": "G360",
+      "shortName": "G360",
       "themeColor": "#0a1a2c",
       "backgroundColor": "#000000",
       "lang": "pt-BR"

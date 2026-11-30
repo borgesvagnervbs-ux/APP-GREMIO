@@ -48,7 +48,7 @@ export default function Login() {
       <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", paddingVertical: 48 }} keyboardShouldPersistTaps="handled">
         <View style={[s.wrap, { gap: 18 }]}>
           <Image source={APP_LOGO} style={{ width: 112, height: 112, borderRadius: 22 }} resizeMode="cover" accessibilityLabel="Logo G 360" />
-          <Text style={st.brand}>{"Tricolor\nem Dia"}</Text>
+          <Text style={st.brand}>G360</Text>
           <Text style={{ color: t.headMuted, fontSize: 15, maxWidth: 360 }}>
             Tudo sobre o Grêmio num lugar só: notícias dos sites que você escolher, vídeos dos seus canais favoritos, aviso de lives e a tabela de jogos.
           </Text>
