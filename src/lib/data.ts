@@ -401,7 +401,7 @@ export const nearKickoff = (m: Match | null, now = Date.now()) =>
   !!m && (isLiveMatch(m, now) || Math.abs(Date.parse(m.kickoff_at) - now) < 60 * 60_000);
 
 // ---------- busca e cadastro de outras fontes ----------
-const FN = "https://wdvsktovaklouzsfrwno.supabase.co/functions/v1/coletor";
+const FN = "https://wdvsktovaklouzsfrwno.supabase.co/functions/v1/aovivo"; // mesma lógica do coletor, função separada (leve)
 export type Found = { tipo: "site" | "canal"; name: string; domain?: string; channel_id?: string; thumb?: string | null; subs?: number | null; detail?: string | null; exists_id?: string | null };
 export async function callServer<T>(acao: string, body: unknown): Promise<T> {
   const r = await fetch(`${FN}?acao=${acao}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

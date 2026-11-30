@@ -32,6 +32,6 @@ alter table public.app_config enable row level security;
 
 -- jogo ao vivo: a cada minuto (o coletor só trabalha se houver jogo perto do horário)
 -- select cron.schedule('jogo-ao-vivo', '* * * * *', $$ select net.http_post(
---   url := 'https://wdvsktovaklouzsfrwno.supabase.co/functions/v1/coletor?aovivo=1',
+--   url := 'https://wdvsktovaklouzsfrwno.supabase.co/functions/v1/aovivo?aovivo=1',
 --   headers := jsonb_build_object('Content-Type','application/json','x-coletor-secret','<SENHA DO COLETOR>'),
 --   body := '{}'::jsonb, timeout_milliseconds := 55000) $$);
