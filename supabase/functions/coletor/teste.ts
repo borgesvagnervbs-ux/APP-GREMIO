@@ -166,9 +166,9 @@ const soon = new Date(Date.now() + 18 * 60000).toISOString();
 
 const rep = await run({ SUPABASE_URL: "https://db.test", SUPABASE_SERVICE_ROLE_KEY: "srv", YOUTUBE_API_KEY: "yt", FOOTBALL_DATA_KEY: "fd" }, new Date(), { force: true, pauseMs: 0 });
 console.log(JSON.stringify(rep, null, 2));
-assert.equal(rep.sites.ge, "2 notícias (google)");
-assert.equal(rep.sites.bandrs, "1 notícias (bing)", "Google bloqueado: usa o Bing");
-assert.equal(rep.sites.oficial, "1 notícias (direct)");
+assert.match(rep.sites.ge, /^2 notícias \(google, \d+ ms\)$/);
+assert.match(rep.sites.bandrs, /^1 notícias \(bing/, "Google bloqueado: usa o Bing");
+assert.match(rep.sites.oficial, /^1 notícias \(direct/);
 const bandNews = writes.items.find((i) => i.source_id === "bandrs");
 assert.equal(bandNews.url, "https://www.band.com.br/esportes/gremio-1", "tira o redirecionamento do Bing");
 assert.equal(bandNews.title, "Grêmio - Inter: o que esperar - análise", "não corta título do Bing");

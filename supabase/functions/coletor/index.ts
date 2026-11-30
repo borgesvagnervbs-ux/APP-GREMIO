@@ -251,12 +251,10 @@ type Env = {
 };
 /** O que foi coletado nesta execução e quais itens são novos (para os avisos). */
 type Acc = { items: Item[]; fresh: Set<string> };
-/** Quais destes itens ainda não estavam no banco. */
-async function freshIds(env: Env, ids: string[]): Promise<Set<string>> {
-  if (!ids.length) return new Set();
-  const have = await db(env).select<{ id: string }>("items", `select=id&id=in.(${encodeURIComponent(ids.map((x) => `"${x.replace(/"/g, "")}"`).join(","))})`);
-  const h = new Set(have.map((x) => x.id));
-  return new Set(ids.filter((x) => !h.has(x)));
+/** Itens que entraram no banco nesta execução (collected_at só é preenchido na primeira gravação). */
+async function freshSince(env: Env, since: string): Promise<Set<string>> {
+  const rows = await db(env).select<{ id: string }>("items", `select=id&collected_at=gte.${since}&limit=2000`);
+  return new Set(rows.map((x) => x.id));
 }
 type Report = { sites: Record<string, string>; canais: Record<string, string>; jogos: string; limpeza: string; avisos: string[] };
 
@@ -284,12 +282,13 @@ async function collectSites(env: Env, sources: Source[], rep: Report, pauseMs = 
   const sites = sitesThisRun(sources);
   for (const [i, s] of sites.entries()) {
     if (i > 0) await sleep(pauseMs);
+    const ts = Date.now();
     try {
       const { items, via } = await fetchNews(s);
-      if (acc) { const f = await freshIds(env, items.map((i) => i.id)); f.forEach((x) => acc.fresh.add(x)); acc.items.push(...items); }
+      if (acc) acc.items.push(...items);
       await D.upsert("items", items);
       await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
-      rep.sites[s.id] = `${items.length} notícias (${via})`;
+      rep.sites[s.id] = `${items.length} notícias (${via}, ${Date.now() - ts} ms)`;
     } catch (e) {
       rep.sites[s.id] = "ERRO: " + (e as Error).message;
       await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: (e as Error).message }).catch(() => {});
@@ -354,7 +353,7 @@ async function collectChannels(env: Env, sources: Source[], rep: Report, daily: 
     if (!entries) continue;
     const rows = entries.map((e) => videoItem(s, e, details.get(e.videoId!)));
     try {
-      if (acc) { const f = await freshIds(env, rows.map((i) => i.id)); f.forEach((x) => acc.fresh.add(x)); acc.items.push(...rows); }
+      if (acc) acc.items.push(...rows);
       await D.upsert("items", rows);
       await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
       const lives = rows.filter((r) => r.kind === "live").length;
@@ -1070,16 +1069,19 @@ export async function run(env: Env, now = new Date(), opts: { force?: boolean; p
   const daily = opts.force || (now.getUTCHours() === 9 && now.getUTCMinutes() < 10); // 1 vez por dia (6h em Brasília)
   const sources = await db(env).sources();
   const acc: Acc = { items: [], fresh: new Set() };
+  const t0 = Date.now(); const since = new Date(t0 - 5000).toISOString();
   await Promise.all([
     collectSites(env, sources, rep, opts.pauseMs ?? 1200, acc),
     collectChannels(env, sources, rep, daily, acc),
     hourly ? collectMatches(env, rep, now).catch((e) => { rep.jogos = "ERRO: " + (e as Error).message; }) : Promise.resolve(),
   ]);
+  rep.avisos.push(`Coleta em ${Math.round((Date.now() - t0) / 1000)} s`);
   if (hourly) { await cleanOld(env, now).then((r) => rep.limpeza = r, (e) => rep.limpeza = "ERRO: " + e.message); }
   // avisos (notificações) do que é novo
   try {
     const next = await db(env).select<{ id: number; kickoff_at: string }>("matches",
       `select=id,kickoff_at&kickoff_at=gte.${now.toISOString()}&status=not.in.(FINISHED,POSTPONED,CANCELLED)&order=kickoff_at&limit=1`);
+    acc.fresh = await freshSince(env, since);
     await db(env).insertIgnore("alerts", itemAlerts(acc.items, acc.fresh, sources, now, next[0] ?? null));
     rep.avisos.push("Notificações: " + await sendPending(env, now));
   } catch (e) { rep.avisos.push("Notificações: ERRO " + (e as Error).message); }
