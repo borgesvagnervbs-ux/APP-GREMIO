@@ -2,7 +2,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { DEFAULT_OPTS, currentSubscription, disablePush, enablePush, loadOpts, pushSupport, type PushOpts } from "../lib/push";
+import { DEFAULT_OPTS, disablePush, enablePush, isSubscribed, loadOpts, pushSupport, type PushOpts } from "../lib/push";
 import { useSession } from "../lib/session";
 import { useTheme } from "../lib/theme";
 import { Button, s } from "./ui";
@@ -24,7 +24,7 @@ export function PushSettings({ compact }: { compact?: boolean }) {
   const [hidden, setHidden] = useState(compact); // no Início, o convite some se a pessoa tocar em "Agora não"
 
   useEffect(() => {
-    currentSubscription().then((sub) => setOn(!!sub && Notification.permission === "granted"), () => setOn(false));
+    isSubscribed().then(setOn, () => setOn(false));
     loadOpts().then(setOpts);
     if (compact) AsyncStorage.getItem("td_push_hide").then((v) => setHidden(!!v), () => setHidden(false));
   }, [compact]);

@@ -1,7 +1,11 @@
-// Notificações no celular. Por enquanto pela versão web (Web Push): Android no Chrome e, no iPhone,
-// depois de "Adicionar à Tela de Início". O servidor (coletor) envia os avisos para quem se inscreveu.
+// Notificações no celular, de dois jeitos:
+//  - versão web (Web Push): Android no Chrome e, no iPhone, depois de "Adicionar à Tela de Início";
+//  - app instalado (lojas): notificações da Expo (expo-notifications).
+// O servidor envia os avisos para quem se inscreveu, com as fontes escolhidas.
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Constants from "expo-constants";
+import * as Device from "expo-device";
+import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
 import { callServer, type Prefs } from "./data";
 
@@ -9,12 +13,22 @@ import { callServer, type Prefs } from "./data";
 const VAPID_PUBLIC = "BB8L6lCqYJFZe3v0LkCd9GBZQJ-fR0_c4UGmO4qaiC12ZuRKOQxBXpg7mAiFTCusTqE323fiZI8tc66YZDrXvb0";
 const BASE = String((Constants.expoConfig?.experiments as { baseUrl?: string } | undefined)?.baseUrl ?? "").replace(/\/$/, "");
 const K_OPTS = "td_push_opts";
+const K_TOKEN = "td_expo_token";
+const native = Platform.OS === "ios" || Platform.OS === "android";
+
+if (native) {
+  // com o app aberto, a notificação também aparece
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({ shouldShowBanner: true, shouldShowList: true, shouldPlaySound: true, shouldSetBadge: false }),
+  });
+}
 
 export type PushOpts = { noticias: boolean; videos: boolean; jogo: boolean };
 export const DEFAULT_OPTS: PushOpts = { noticias: true, videos: true, jogo: true };
 
 /** "ok" = dá para ativar; "ios" = iPhone/iPad fora da Tela de Início; "no" = este navegador não aceita. */
 export function pushSupport(): "ok" | "ios" | "no" {
+  if (native) return Device.isDevice ? "ok" : "no";
   if (Platform.OS !== "web" || typeof window === "undefined" || typeof navigator === "undefined") return "no";
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const standalone = window.matchMedia?.("(display-mode: standalone)").matches || (navigator as unknown as { standalone?: boolean }).standalone === true;
@@ -31,8 +45,17 @@ function keyBytes(b64: string) {
 async function registration() {
   return (await navigator.serviceWorker.getRegistration(`${BASE}/`)) ?? null;
 }
+/** Está inscrito neste aparelho? */
+export async function isSubscribed(): Promise<boolean> {
+  if (native) {
+    const tok = await AsyncStorage.getItem(K_TOKEN).catch(() => null);
+    return !!tok && (await Notifications.getPermissionsAsync()).granted;
+  }
+  const sub = await currentSubscription();
+  return !!sub && Notification.permission === "granted";
+}
 export async function currentSubscription(): Promise<PushSubscription | null> {
-  if (pushSupport() !== "ok") return null;
+  if (native || pushSupport() !== "ok") return null;
   const r = await registration();
   return r ? r.pushManager.getSubscription() : null;
 }
@@ -41,8 +64,26 @@ export async function loadOpts(): Promise<PushOpts> {
 }
 
 /** Pede permissão, inscreve este aparelho e manda ao servidor as fontes escolhidas e os tipos de aviso. */
+async function expoToken(): Promise<string> {
+  const projectId = (Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined)?.eas?.projectId ?? Constants.easConfig?.projectId;
+  if (!projectId) throw new Error("Notificações do app ainda não configuradas (falta o projeto EAS).");
+  if (Platform.OS === "android") {
+    await Notifications.setNotificationChannelAsync("default", { name: "Avisos do Grêmio", importance: Notifications.AndroidImportance.HIGH, lightColor: "#0b6fc2" });
+  }
+  return (await Notifications.getExpoPushTokenAsync({ projectId })).data;
+}
+
 export async function enablePush(prefs: Prefs | null, opts: PushOpts): Promise<void> {
-  if (pushSupport() !== "ok") throw new Error("Este navegador não aceita notificações.");
+  if (pushSupport() !== "ok") throw new Error("Este aparelho não aceita notificações.");
+  if (native) {
+    let perm = await Notifications.getPermissionsAsync();
+    if (!perm.granted) perm = await Notifications.requestPermissionsAsync();
+    if (!perm.granted) throw new Error("As notificações foram bloqueadas. Para liberar, abra Ajustes do celular > Tricolor em Dia > Notificações.");
+    const token = await expoToken();
+    await callServer("inscrever", { expo_token: token, sites: prefs?.sites ?? [], channels: prefs?.channels ?? [], opts });
+    await AsyncStorage.multiSet([[K_TOKEN, token], [K_OPTS, JSON.stringify(opts)]]).catch(() => {});
+    return;
+  }
   const perm = await Notification.requestPermission();
   if (perm !== "granted") throw new Error("As notificações foram bloqueadas. Para liberar, toque no cadeado ao lado do endereço do site (ou nas configurações do celular) e permita notificações.");
   const r = (await registration()) ?? (await navigator.serviceWorker.register(`${BASE}/sw.js`, { scope: `${BASE}/` }));
@@ -53,6 +94,12 @@ export async function enablePush(prefs: Prefs | null, opts: PushOpts): Promise<v
 }
 
 export async function disablePush(): Promise<void> {
+  if (native) {
+    const tok = await AsyncStorage.getItem(K_TOKEN).catch(() => null);
+    if (tok) await callServer("desinscrever", { expo_token: tok }).catch(() => {});
+    await AsyncStorage.removeItem(K_TOKEN).catch(() => {});
+    return;
+  }
   const sub = await currentSubscription();
   if (!sub) return;
   await callServer("desinscrever", { endpoint: sub.endpoint }).catch(() => {});
@@ -61,6 +108,19 @@ export async function disablePush(): Promise<void> {
 
 /** Quando o torcedor troca sites/canais, avisa o servidor (se as notificações estiverem ligadas). */
 export async function syncPush(prefs: Prefs | null): Promise<void> {
+  if (native) {
+    const tok = await AsyncStorage.getItem(K_TOKEN).catch(() => null);
+    if (tok) await callServer("inscrever", { expo_token: tok, sites: prefs?.sites ?? [], channels: prefs?.channels ?? [], opts: await loadOpts() });
+    return;
+  }
   const sub = await currentSubscription();
   if (sub) await callServer("inscrever", { ...sub.toJSON(), sites: prefs?.sites ?? [], channels: prefs?.channels ?? [], opts: await loadOpts() });
+}
+
+/** Ao tocar numa notificação no app instalado, abre a tela certa (jogo, vídeo) ou o site da notícia. */
+export function listenNotificationTaps(open: (url: string) => void) {
+  return native ? Notifications.addNotificationResponseReceivedListener((r) => {
+    const url = r.notification.request.content.data?.url;
+    if (typeof url === "string") open(url);
+  }) : null;
 }
