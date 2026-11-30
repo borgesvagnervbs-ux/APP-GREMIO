@@ -202,7 +202,7 @@ export function videoItem(src: Source, e: FeedEntry, yt: YtVideo | undefined): I
 // ---------------------------------------------------------------------
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function getText(url: string, ms = 15000): Promise<string> {
+async function getText(url: string, ms = 10000): Promise<string> {
   const r = await fetch(url, { headers: { "user-agent": UA, accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, */*" }, signal: AbortSignal.timeout(ms) });
   if (!r.ok) throw new Error(`HTTP ${r.status} em ${new URL(url).host}`);
   return await r.text();
@@ -277,23 +277,33 @@ export function sitesThisRun(sources: Source[], extras = 6): Source[] {
   const custom = sites.filter((s) => s.custom).sort((a, b) => (a.last_run_at ?? "").localeCompare(b.last_run_at ?? "")).slice(0, extras);
   return [...sites.filter((s) => !s.custom), ...custom];
 }
-async function collectSites(env: Env, sources: Source[], rep: Report, pauseMs = 1200, acc?: Acc) {
+async function collectSites(env: Env, sources: Source[], rep: Report, pauseMs = 1200, acc?: Acc, budgetMs = 95_000) {
   const D = db(env);
-  const sites = sitesThisRun(sources);
-  for (const [i, s] of sites.entries()) {
-    if (i > 0) await sleep(pauseMs);
-    const ts = Date.now();
-    try {
-      const { items, via } = await fetchNews(s);
-      if (acc) acc.items.push(...items);
-      await D.upsert("items", items);
-      await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
-      rep.sites[s.id] = `${items.length} notícias (${via}, ${Date.now() - ts} ms)`;
-    } catch (e) {
-      rep.sites[s.id] = "ERRO: " + (e as Error).message;
-      await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: (e as Error).message }).catch(() => {});
+  // os que estão há mais tempo sem coleta vão primeiro; se o tempo acabar, o resto fica para a próxima vez
+  const sites = sitesThisRun(sources).sort((a, b) => (a.last_run_at ?? "").localeCompare(b.last_run_at ?? ""));
+  const deadline = Date.now() + budgetMs;
+  let next = 0;
+  // 3 sites ao mesmo tempo (com pausa entre pedidos de cada fila), para caber no tempo máximo da função
+  const lane = async (k: number) => {
+    if (k > 0) await sleep(pauseMs * k / 3);
+    while (next < sites.length) {
+      const s = sites[next++];
+      if (Date.now() > deadline) { rep.sites[s.id] = "fica para a próxima (tempo)"; continue; }
+      const ts = Date.now();
+      try {
+        const { items, via } = await fetchNews(s);
+        if (acc) acc.items.push(...items);
+        await D.upsert("items", items);
+        await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
+        rep.sites[s.id] = `${items.length} notícias (${via}, ${Date.now() - ts} ms)`;
+      } catch (e) {
+        rep.sites[s.id] = "ERRO: " + (e as Error).message;
+        await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: (e as Error).message }).catch(() => {});
+      }
+      if (next < sites.length) await sleep(pauseMs);
     }
-  }
+  };
+  await Promise.all([0, 1, 2].map(lane));
 }
 
 // ---------- 2. Canais do YouTube ----------
