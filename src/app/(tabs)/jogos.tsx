@@ -3,7 +3,7 @@
 import { router } from "expo-router";
 import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { AccountButton, Scroll } from "../../components/screen";
+import { HeaderActions, Scroll } from "../../components/screen";
 import { Chips, CompChips, CompLogo, Empty, Header, Loading, MatchCard, s, Section, StandingsTable, useLoad, WhereButtons } from "../../components/ui";
 import { competitionsIn, filterMatches, FINISHED, getMatches, getStandings, isGremio, record, ties, viewsFor, type CompView, type Match, type Standing, type Tie, type Where } from "../../lib/data";
 import { useTheme } from "../../lib/theme";
@@ -126,7 +126,7 @@ export default function Jogos() {
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
-      <Header title="Jogos" subtitle="Tabelas, jogos, resultados e estatísticas" right={<AccountButton />} />
+      <Header title="Jogos" subtitle="Tabelas, jogos, resultados e estatísticas" right={<HeaderActions />} />
       {loading && empty ? <Loading /> : error && empty ? <Loading error={error} onRetry={reload} /> :
         <Scroll refreshing={refreshing} onRefresh={reload}>
           <View style={{ gap: 10, marginTop: 14 }}>

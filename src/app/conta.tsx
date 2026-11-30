@@ -1,6 +1,5 @@
 import { router } from "expo-router";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { PushSettings } from "../components/push";
 import { Button, Header, s } from "../components/ui";
 import { useSession } from "../lib/session";
 import { useSources } from "../lib/sources";
@@ -28,7 +27,6 @@ export default function Conta() {
           <Text style={{ color: t.fg }}>{names(prefs?.channels)}</Text>
         </View>
         <Button label="Trocar sites e canais" onPress={() => router.push("/escolher")} />
-        <PushSettings />
         <Button label="Sair" ghost onPress={async () => { await signOut(); router.replace("/login"); }} />
         <Text style={{ color: t.muted, fontSize: 12 }}>App de torcedor, sem vínculo oficial com o Grêmio. Notícias abrem no site de quem publicou; vídeos tocam aqui no app pelo player oficial do YouTube.</Text>
       </ScrollView>

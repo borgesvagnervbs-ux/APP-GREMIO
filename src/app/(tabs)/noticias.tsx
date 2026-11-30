@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { View } from "react-native";
-import { AccountButton, Scroll } from "../../components/screen";
+import { HeaderActions, Scroll } from "../../components/screen";
 import { Chips, Empty, Header, ItemCard, Loading, useLoad } from "../../components/ui";
 import { getNews, sourceIcon, type Item } from "../../lib/data";
 import { useSession } from "../../lib/session";
@@ -20,7 +20,7 @@ export default function Noticias() {
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
-      <Header title="Notícias" subtitle="Do Grêmio, nos 5 sites que você escolheu" right={<AccountButton />}>
+      <Header title="Notícias" subtitle="Do Grêmio, nos 5 sites que você escolheu" right={<HeaderActions />}>
         <Chips options={options} value={filter} onChange={setFilter} />
       </Header>
       {loading && !data.length ? <Loading /> : error && !data.length ? <Loading error={error} onRetry={reload} /> :

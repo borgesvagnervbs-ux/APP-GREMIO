@@ -1,7 +1,6 @@
 import { router } from "expo-router";
 import { Pressable, Text, View } from "react-native";
-import { PushSettings } from "../../components/push";
-import { AccountButton, Scroll } from "../../components/screen";
+import { HeaderActions, Scroll } from "../../components/screen";
 import { CompLogo, Empty, Header, ItemCard, LiveBanner, Loading, MatchCard, s, Section, StandingsTable, useLoad } from "../../components/ui";
 import { useState } from "react";
 import { getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, latestPerSource, nearKickoff, nextMatch, type Item, type Match, type Standing } from "../../lib/data";
@@ -64,13 +63,12 @@ export default function Inicio() {
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
-      <Header title={`Olá, ${name || "torcedor"}`} subtitle="As últimas do Tricolor" right={<AccountButton />} />
+      <Header title={`Olá, ${name || "torcedor"}`} subtitle="As últimas do Tricolor" right={<HeaderActions />} />
       {loading && first ? <Loading /> : error && first ? <Loading error={error} onRetry={reload} /> :
         <Scroll refreshing={refreshing} onRefresh={reload}>
           {live ? <LiveBanner item={live} src={byId[live.source_id]} onPress={() => router.navigate({ pathname: "/videos", params: { aba: "lives" } })} /> : null}
           {next ? <><Section title={isLiveMatch(next) ? "Jogo ao vivo" : "Próximo jogo"} /><MatchCard m={next} highlight onPress={() => router.push(`/jogo/${next.id}`)} /></> : null}
           {table()}
-          <PushSettings compact />
 
           <Section title="Notícias" note="a mais recente de cada site" />
           {data.news.map((it) => <ItemCard key={it.id} item={it} src={byId[it.source_id]} />)}

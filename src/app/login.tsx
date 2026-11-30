@@ -1,7 +1,7 @@
 import { router } from "expo-router";
 import { useState } from "react";
-import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import { Button, Crest, DISPLAY, s, StripeBand } from "../components/ui";
+import { Image, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { APP_LOGO, Button, DISPLAY, s, StripeBand } from "../components/ui";
 import { useSession } from "../lib/session";
 import { supabase } from "../lib/supabase";
 import { useTheme } from "../lib/theme";
@@ -47,7 +47,7 @@ export default function Login() {
       <StripeBand height={10} />
       <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", paddingVertical: 48 }} keyboardShouldPersistTaps="handled">
         <View style={[s.wrap, { gap: 18 }]}>
-          <View style={st.crest}><Crest size={64} /></View>
+          <Image source={APP_LOGO} style={{ width: 112, height: 112, borderRadius: 22 }} resizeMode="cover" accessibilityLabel="Logo G 360" />
           <Text style={st.brand}>{"Tricolor\nem Dia"}</Text>
           <Text style={{ color: t.headMuted, fontSize: 15, maxWidth: 360 }}>
             Tudo sobre o Grêmio num lugar só: notícias dos sites que você escolher, vídeos dos seus canais favoritos, aviso de lives e a tabela de jogos.
@@ -81,7 +81,6 @@ export default function Login() {
 }
 
 const st = StyleSheet.create({
-  crest: { width: 84, height: 84, borderRadius: 42, backgroundColor: "#fff", alignItems: "center", justifyContent: "center" },
   brand: { fontFamily: DISPLAY, color: "#fff", fontSize: 50, lineHeight: 50, fontWeight: "800", textTransform: "uppercase" },
   label: { color: "#ffffff", fontSize: 12, letterSpacing: 1, textTransform: "uppercase" },
   input: { borderWidth: 1, borderColor: "rgba(255,255,255,0.45)", backgroundColor: "rgba(0,0,0,0.35)", borderRadius: 10, paddingHorizontal: 14, paddingVertical: 13, fontSize: 16 },

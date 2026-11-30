@@ -44,7 +44,7 @@ export function PushSettings({ compact }: { compact?: boolean }) {
   const title = <Text style={[s.h3, { color: t.fg }]}>Notificações</Text>;
   if (compact && (hidden || support === "no")) return null;
   if (support === "ios") return <View style={box}>{title}
-    <Text style={{ color: t.fg }}>No iPhone, as notificações só funcionam com o app na Tela de Início: toque em Compartilhar (o quadrado com a seta) e depois em “Adicionar à Tela de Início”. Abra o app pelo novo ícone e ative em Minha conta.</Text>
+    <Text style={{ color: t.fg }}>No iPhone, as notificações só funcionam com o app na Tela de Início: toque em Compartilhar (o quadrado com a seta) e depois em “Adicionar à Tela de Início”. Abra o app pelo novo ícone e toque no sininho no alto da tela.</Text>
     {compact ? <Pressable onPress={hide} style={{ alignSelf: "flex-end" }}><Text style={{ color: t.blue, fontWeight: "600" }}>Agora não</Text></Pressable> : null}</View>;
   if (support === "no") return compact ? null : <View style={box}>{title}
     <Text style={{ color: t.muted }}>Este navegador não aceita notificações. No Android, abra o app pelo Chrome. Na versão do app das lojas os avisos também vão chegar.</Text></View>;

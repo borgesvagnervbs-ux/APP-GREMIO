@@ -2,7 +2,7 @@ import { useLocalSearchParams, router } from "expo-router";
 import { useState } from "react";
 import { View } from "react-native";
 import { LivesBody } from "../../components/lives";
-import { AccountButton, Scroll } from "../../components/screen";
+import { HeaderActions, Scroll } from "../../components/screen";
 import { Chips, Empty, Header, ItemCard, Loading, NavTabs, useLoad } from "../../components/ui";
 import { getVideos, sourceIcon, type Item } from "../../lib/data";
 import { useSession } from "../../lib/session";
@@ -28,7 +28,7 @@ export default function Videos() {
 
   return (
     <View style={{ flex: 1, backgroundColor: t.bg }}>
-      <Header title="Vídeos" subtitle={aba === "videos" ? "Dos 5 canais que você escolheu" : "Ao vivo agora e agendadas nos seus canais"} right={<AccountButton />}>
+      <Header title="Vídeos" subtitle={aba === "videos" ? "Dos 5 canais que você escolheu" : "Ao vivo agora e agendadas nos seus canais"} right={<HeaderActions />}>
         <NavTabs<Aba> value={aba} onChange={setAba} tabs={[{ id: "videos", label: "Vídeos", icon: "play-circle" }, { id: "lives", label: "Lives", icon: "radio" }]} />
         {aba === "videos" ? <View style={{ paddingTop: 10 }}><Chips options={options} value={filter} onChange={setFilter} /></View> : null}
       </Header>
