@@ -43,3 +43,4 @@ yarn-error.*
 .claude/
 *.png
 !assets/**/*.png
+!public/*.png
