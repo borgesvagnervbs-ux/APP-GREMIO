@@ -1,0 +1,1140 @@
+// =====================================================================
+// App Grêmio · COLETOR (Supabase Edge Function, TypeScript/Deno)
+//
+// O que faz a cada execução (o agendamento chama a cada 10 minutos):
+//   1. Sites  -> busca as notícias sobre o Grêmio de cada site (Google Notícias filtrado
+//               pelo domínio do site, ou o RSS próprio do site se cadastrado em feed_url).
+//   2. Canais -> lê os vídeos novos de cada canal pelo feed do YouTube, e pela API do
+//               YouTube descobre quais são lives agendadas/ao vivo, horário, views e duração.
+//               1 vez por dia atualiza os inscritos e reordena o ranking dos canais.
+//   3. Jogos  -> 1 vez por hora: jogos da temporada e resumo de cada jogo (ESPN) e tabela do
+//               Brasileirão, rodada e árbitro (football-data.org).
+//   4. Limpeza-> 1 vez por hora apaga o que tem mais de 30 dias (guardando as 20 mais recentes de cada fonte).
+//
+// Segredos necessários (Supabase > Edge Functions > Secrets):
+//   COLETOR_SECRET     senha que o agendamento envia (invente uma, ex.: 40 letras aleatórias)
+//   YOUTUBE_API_KEY    chave da YouTube Data API v3 (Google Cloud, grátis)
+//   FOOTBALL_DATA_KEY  chave do football-data.org (grátis)
+// SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY o Supabase já fornece sozinho.
+//
+// Sem dependências externas: funciona colando este arquivo no editor do Supabase.
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// Tipos
+// ---------------------------------------------------------------------
+export type Source = {
+  id: string; kind: "site" | "canal"; name: string; rank: number; active: boolean;
+  domain: string | null; feed_url: string | null;
+  yt_query: string | null; yt_channel_id: string | null; yt_subscribers: number | null;
+  gremio_only: boolean; custom?: boolean; last_run_at?: string | null;
+};
+export type Item = {
+  id: string; source_id: string; kind: "noticia" | "video" | "live";
+  title: string; url: string; image_url: string | null; summary: string | null;
+  published_at: string; yt_video_id?: string | null; views?: number | null;
+  duration_s?: number | null; live_status?: "upcoming" | "live" | "none" | null;
+  live_starts_at?: string | null; updated_at?: string;
+};
+export type FeedEntry = {
+  title: string; link: string; published: string | null; summary: string | null;
+  image: string | null; videoId: string | null; views: number | null; sourceName: string | null;
+};
+
+// ---------------------------------------------------------------------
+// Funções puras (testáveis sem internet)
+// ---------------------------------------------------------------------
+export const GREMIO_RE = /gr[eê]mio|tricolor ga[uú]cho|imortal tricolor|arena do gr[eê]mio/i;
+
+export function decodeEntities(s: string): string {
+  return s
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+}
+export function stripHtml(s: string): string {
+  // feeds costumam mandar o HTML "escapado" (&lt;p&gt;): decodifica, remove tags, decodifica de novo
+  const noTags = (x: string) => x.replace(/<[^>]*>/g, " ");
+  return decodeEntities(noTags(decodeEntities(noTags(s)))).replace(/\s+/g, " ").trim();
+}
+function inner(block: string, tag: string): string | null {
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i");
+  const m = block.match(re);
+  if (!m) return null;
+  let v = m[1].trim();
+  const cdata = v.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/);
+  if (cdata) v = cdata[1];
+  return v;
+}
+function attr(block: string, tag: string, name: string): string | null {
+  const re = new RegExp(`<${tag}\\b[^>]*\\b${name}="([^"]*)"`, "i");
+  const m = block.match(re);
+  return m ? decodeEntities(m[1]) : null;
+}
+
+/** Lê RSS 2.0 (sites, Google Notícias) e Atom (YouTube). */
+export function parseFeed(xml: string): FeedEntry[] {
+  const isAtom = /<entry[\s>]/i.test(xml) && !/<item[\s>]/i.test(xml);
+  const blocks = xml.split(isAtom ? /<entry[\s>]/i : /<item[\s>]/i).slice(1)
+    .map((b) => b.split(isAtom ? /<\/entry>/i : /<\/item>/i)[0]);
+  return blocks.map((b) => {
+    const rawTitle = inner(b, "title");
+    const desc = inner(b, "description") ?? inner(b, "media:description") ?? inner(b, "summary") ?? inner(b, "content:encoded");
+    let link = isAtom ? (attr(b, "link", "href") ?? "") : (inner(b, "link") ?? attr(b, "link", "href") ?? "");
+    link = decodeEntities(link.trim());
+    const image =
+      attr(b, "media:thumbnail", "url") ?? attr(b, "media:content", "url") ??
+      attr(b, "enclosure", "url") ?? (desc ? (desc.match(/<img[^>]+src="([^"]+)"/i)?.[1] ?? null) : null);
+    const views = attr(b, "media:statistics", "views");
+    return {
+      title: rawTitle ? stripHtml(rawTitle) : "",
+      link,
+      published: inner(b, "pubDate") ?? inner(b, "published") ?? inner(b, "updated") ?? inner(b, "dc:date"),
+      summary: desc ? stripHtml(desc).slice(0, 400) || null : null,
+      image: image ? decodeEntities(image) : null,
+      videoId: inner(b, "yt:videoId"),
+      views: views ? Number(views) : null,
+      sourceName: inner(b, "source") ? stripHtml(inner(b, "source")!) : null,
+    };
+  }).filter((e) => e.title && e.link);
+}
+
+/** Google Notícias termina o título com " - Nome do Site": tiramos isso. */
+export function cleanGoogleTitle(title: string, sourceName: string | null): string {
+  if (sourceName && title.endsWith(" - " + sourceName)) return title.slice(0, -(sourceName.length + 3)).trim();
+  return title.replace(/\s+-\s+[^-]{2,60}$/, "").trim();
+}
+
+export function googleNewsUrl(domain: string): string {
+  const q = `Grêmio site:${domain} when:7d`;
+  return `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=pt-BR&gl=BR&ceid=BR:pt-419`;
+}
+
+/** Id estável e curto a partir de um texto (FNV-1a 64 bits em hexadecimal). */
+export function stableId(s: string): string {
+  let h = 0xcbf29ce484222325n;
+  for (const ch of new TextEncoder().encode(s)) { h ^= BigInt(ch); h = (h * 0x100000001b3n) & 0xffffffffffffffffn; }
+  return h.toString(16).padStart(16, "0");
+}
+
+export function toIso(d: string | null): string {
+  const t = d ? Date.parse(d) : NaN;
+  return Number.isNaN(t) ? new Date().toISOString() : new Date(t).toISOString();
+}
+
+/** Duração ISO 8601 do YouTube (PT1H2M3S) em segundos. */
+export function isoDuration(s: string | null | undefined): number | null {
+  if (!s) return null;
+  const m = s.match(/^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/);
+  if (!m) return null;
+  const [, d, h, mi, se] = m.map((x) => (x ? Number(x) : 0));
+  return d * 86400 + h * 3600 + mi * 60 + se;
+}
+
+export type NewsMode = "google" | "bing" | "direct";
+
+export function bingNewsUrl(domain: string): string {
+  return `https://www.bing.com/news/search?q=${encodeURIComponent(`Grêmio site:${domain}`)}&format=rss&setlang=pt-BR&cc=BR`;
+}
+
+/** O Bing manda um link de redirecionamento com o endereço real no parâmetro "url". */
+export function unwrapLink(link: string): string {
+  try {
+    const u = new URL(link);
+    if (/(^|\.)bing\.com$/.test(u.hostname) && u.searchParams.get("url")) return u.searchParams.get("url")!;
+  } catch { /* link inválido: mantém */ }
+  return link;
+}
+
+export function newsItemsFromFeed(src: Source, entries: FeedEntry[], mode: NewsMode, max = 15): Item[] {
+  const now = new Date().toISOString();
+  const searched = mode !== "direct"; // buscas já filtram por "Grêmio"
+  return entries
+    .filter((e) => searched || GREMIO_RE.test(e.title + " " + (e.summary ?? "")))
+    .slice(0, max)
+    .map((e) => {
+      const title = mode === "google" ? cleanGoogleTitle(e.title, e.sourceName) : e.title;
+      return {
+        // buscas usam o título no id: a mesma notícia vinda do Google ou do Bing não duplica
+        id: "n_" + stableId(src.id + "|" + (searched ? title.toLowerCase() : e.link)),
+        source_id: src.id, kind: "noticia" as const,
+        title, url: unwrapLink(e.link), image_url: e.image,
+        summary: mode === "google" ? null : e.summary, // o resumo do Google Notícias só repete o título
+        published_at: toIso(e.published), updated_at: now,
+      };
+    })
+    // o banco recusa o mesmo id duas vezes no mesmo envio
+    .filter((it, i, arr) => arr.findIndex((x) => x.id === it.id) === i);
+}
+
+export function videoEntriesForChannel(src: Source, entries: FeedEntry[]): FeedEntry[] {
+  return entries.filter((e) => e.videoId && (src.gremio_only || GREMIO_RE.test(e.title + " " + (e.summary ?? ""))));
+}
+
+type YtVideo = {
+  id: string;
+  snippet?: { liveBroadcastContent?: string; publishedAt?: string; thumbnails?: Record<string, { url: string }> };
+  contentDetails?: { duration?: string };
+  statistics?: { viewCount?: string };
+  liveStreamingDetails?: { scheduledStartTime?: string; actualStartTime?: string; actualEndTime?: string };
+};
+export function videoItem(src: Source, e: FeedEntry, yt: YtVideo | undefined): Item {
+  const lbc = yt?.snippet?.liveBroadcastContent; // 'upcoming' | 'live' | 'none'
+  const live = lbc === "upcoming" || lbc === "live";
+  const thumbs = yt?.snippet?.thumbnails;
+  return {
+    id: "v_" + e.videoId, source_id: src.id, kind: live ? "live" : "video",
+    title: e.title, url: `https://www.youtube.com/watch?v=${e.videoId}`,
+    image_url: thumbs?.high?.url ?? thumbs?.medium?.url ?? e.image,
+    summary: e.summary, published_at: toIso(e.published),
+    yt_video_id: e.videoId,
+    views: yt?.statistics?.viewCount ? Number(yt.statistics.viewCount) : e.views,
+    duration_s: live ? null : isoDuration(yt?.contentDetails?.duration),
+    live_status: (lbc as Item["live_status"]) ?? null,
+    live_starts_at: yt?.liveStreamingDetails?.actualStartTime ?? yt?.liveStreamingDetails?.scheduledStartTime ?? null,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+// ---------------------------------------------------------------------
+// Acesso à internet e ao banco
+// ---------------------------------------------------------------------
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function getText(url: string, ms = 10000): Promise<string> {
+  const r = await fetch(url, { headers: { "user-agent": UA, accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, */*" }, signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`HTTP ${r.status} em ${new URL(url).host}`);
+  return await r.text();
+}
+async function getJson<T>(url: string, headers: Record<string, string> = {}, ms = 15000): Promise<T> {
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`HTTP ${r.status} em ${new URL(url).host}: ${(await r.text()).slice(0, 200)}`);
+  return await r.json() as T;
+}
+
+function db(env: Env) {
+  const base = env.SUPABASE_URL.replace(/\/$/, "") + "/rest/v1";
+  const h = { apikey: env.SUPABASE_SERVICE_ROLE_KEY, authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`, "content-type": "application/json" };
+  async function call(path: string, init: RequestInit) {
+    const r = await fetch(base + path, { ...init, headers: { ...h, ...(init.headers as Record<string, string> ?? {}) } });
+    if (!r.ok) throw new Error(`Banco: ${r.status} ${(await r.text()).slice(0, 300)}`);
+    const text = await r.text(); // com "return=minimal" o banco responde sem corpo
+    return text ? JSON.parse(text) : null;
+  }
+  return {
+    sources: () => call("/sources?active=eq.true&order=kind,rank", { method: "GET" }) as Promise<Source[]>,
+    upsert: (table: string, rows: unknown[], onConflict = "id") => rows.length
+      ? call(`/${table}?on_conflict=${onConflict}`, { method: "POST", body: JSON.stringify(rows), headers: { prefer: "resolution=merge-duplicates,return=minimal" } })
+      : Promise.resolve(null),
+    patchSource: (id: string, patch: Partial<Source> & Record<string, unknown>) =>
+      call(`/sources?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(patch), headers: { prefer: "return=minimal" } }),
+    rpc: (fn: string) => call(`/rpc/${fn}`, { method: "POST", body: "{}" }),
+    select: <T>(table: string, query: string) => call(`/${table}?${query}`, { method: "GET" }) as Promise<T[]>,
+    patch: (table: string, filter: string, patch: Record<string, unknown>) =>
+      call(`/${table}?${filter}`, { method: "PATCH", body: JSON.stringify(patch), headers: { prefer: "return=minimal" } }),
+    del: (table: string, filter: string) => call(`/${table}?${filter}`, { method: "DELETE", headers: { prefer: "return=minimal" } }),
+    /** Insere e ignora o que já existe (mesma chave). */
+    insertIgnore: (table: string, rows: unknown[], onConflict = "key") => rows.length
+      ? call(`/${table}?on_conflict=${onConflict}`, { method: "POST", body: JSON.stringify(rows), headers: { prefer: "resolution=ignore-duplicates,return=minimal" } })
+      : Promise.resolve(null),
+    /** Atualiza e devolve só as linhas que este pedido conseguiu alterar. */
+    claim: <T>(table: string, filter: string, patch: Record<string, unknown>) =>
+      call(`/${table}?${filter}`, { method: "PATCH", body: JSON.stringify(patch), headers: { prefer: "return=representation" } }) as Promise<T[]>,
+  };
+}
+
+type Env = {
+  SUPABASE_URL: string; SUPABASE_SERVICE_ROLE_KEY: string; COLETOR_SECRET?: string;
+  YOUTUBE_API_KEY?: string; FOOTBALL_DATA_KEY?: string; GREMIO_FD_TEAM_ID?: string;
+  VAPID_PRIVATE_JWK?: string; // chave das notificações (Web Push), em formato JWK
+};
+/** O que foi coletado nesta execução e quais itens são novos (para os avisos). */
+type Acc = { items: Item[]; fresh: Set<string> };
+/** Itens que entraram no banco nesta execução (collected_at só é preenchido na primeira gravação). */
+async function freshSince(env: Env, since: string): Promise<Set<string>> {
+  const rows = await db(env).select<{ id: string }>("items", `select=id&collected_at=gte.${since}&limit=2000`);
+  return new Set(rows.map((x) => x.id));
+}
+type Report = { sites: Record<string, string>; canais: Record<string, string>; jogos: string; limpeza: string; avisos: string[] };
+
+// ---------- 1. Sites ----------
+// Um site por vez, com pausa: o Google Notícias bloqueia (HTTP 503) muitos pedidos simultâneos.
+// Se o Google falhar, tenta o Bing Notícias.
+export async function fetchNews(s: Source): Promise<{ items: Item[]; via: NewsMode }> {
+  if (s.feed_url) return { items: newsItemsFromFeed(s, parseFeed(await getText(s.feed_url)), "direct"), via: "direct" };
+  try {
+    return { items: newsItemsFromFeed(s, parseFeed(await getText(googleNewsUrl(s.domain!))), "google"), via: "google" };
+  } catch (e) {
+    try { return { items: newsItemsFromFeed(s, parseFeed(await getText(bingNewsUrl(s.domain!))), "bing"), via: "bing" }; }
+    catch (e2) { throw new Error(`${(e as Error).message}; Bing: ${(e2 as Error).message}`); }
+  }
+}
+
+/** Sites extras (achados pela busca do app) são coletados em rodízio, alguns por vez, para a coleta não ficar lenta. */
+export function sitesThisRun(sources: Source[], extras = 6): Source[] {
+  const sites = sources.filter((s) => s.kind === "site");
+  const custom = sites.filter((s) => s.custom).sort((a, b) => (a.last_run_at ?? "").localeCompare(b.last_run_at ?? "")).slice(0, extras);
+  return [...sites.filter((s) => !s.custom), ...custom];
+}
+async function collectSites(env: Env, sources: Source[], rep: Report, pauseMs = 1200, acc?: Acc, budgetMs = 95_000) {
+  const D = db(env);
+  // os que estão há mais tempo sem coleta vão primeiro; se o tempo acabar, o resto fica para a próxima vez
+  const sites = sitesThisRun(sources).sort((a, b) => (a.last_run_at ?? "").localeCompare(b.last_run_at ?? ""));
+  const deadline = Date.now() + budgetMs;
+  let next = 0;
+  // 3 sites ao mesmo tempo (com pausa entre pedidos de cada fila), para caber no tempo máximo da função
+  const lane = async (k: number) => {
+    if (k > 0) await sleep(pauseMs * k / 3);
+    while (next < sites.length) {
+      const s = sites[next++];
+      if (Date.now() > deadline) { rep.sites[s.id] = "fica para a próxima (tempo)"; continue; }
+      const ts = Date.now();
+      try {
+        const { items, via } = await fetchNews(s);
+        if (acc) acc.items.push(...items);
+        await D.upsert("items", items);
+        await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
+        rep.sites[s.id] = `${items.length} notícias (${via}, ${Date.now() - ts} ms)`;
+      } catch (e) {
+        rep.sites[s.id] = "ERRO: " + (e as Error).message;
+        await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: (e as Error).message }).catch(() => {});
+      }
+      if (next < sites.length) await sleep(pauseMs);
+    }
+  };
+  await Promise.all([0, 1, 2].map(lane));
+}
+
+// ---------- 2. Canais do YouTube ----------
+const YT = "https://www.googleapis.com/youtube/v3";
+async function resolveChannel(env: Env, s: Source): Promise<{ id: string; subs: number | null } | null> {
+  // custa 100 unidades da cota (de 10.000/dia), e só acontece uma vez por canal
+  const r = await getJson<{ items?: { id: { channelId: string } }[] }>(
+    `${YT}/search?part=snippet&type=channel&maxResults=1&regionCode=BR&q=${encodeURIComponent(s.yt_query ?? s.name)}&key=${env.YOUTUBE_API_KEY}`);
+  const id = r.items?.[0]?.id?.channelId;
+  return id ? { id, subs: null } : null;
+}
+
+async function collectChannels(env: Env, sources: Source[], rep: Report, daily: boolean, acc?: Acc) {
+  const D = db(env);
+  const chans = sources.filter((s) => s.kind === "canal");
+  if (!env.YOUTUBE_API_KEY) rep.avisos.push("Sem YOUTUBE_API_KEY: canais novos não são localizados e lives não são detectadas.");
+
+  // a) localizar canais ainda sem id
+  for (const s of chans.filter((c) => !c.yt_channel_id)) {
+    if (!env.YOUTUBE_API_KEY) { rep.canais[s.id] = "aguardando chave do YouTube"; continue; }
+    try {
+      const found = await resolveChannel(env, s);
+      if (found) { s.yt_channel_id = found.id; await D.patchSource(s.id, { yt_channel_id: found.id }); }
+      else rep.canais[s.id] = "canal não encontrado: ajuste yt_query";
+    } catch (e) { rep.canais[s.id] = "ERRO ao localizar: " + (e as Error).message; }
+  }
+  const ready = chans.filter((c) => c.yt_channel_id);
+
+  // b) vídeos recentes pelo feed público (não gasta cota)
+  const perChannel = new Map<string, FeedEntry[]>();
+  await Promise.all(ready.map(async (s) => {
+    try {
+      const xml = await getText(`https://www.youtube.com/feeds/videos.xml?channel_id=${s.yt_channel_id}`);
+      perChannel.set(s.id, videoEntriesForChannel(s, parseFeed(xml)).slice(0, 10));
+    } catch (e) {
+      rep.canais[s.id] = "ERRO no feed: " + (e as Error).message;
+      await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: (e as Error).message }).catch(() => {});
+    }
+  }));
+
+  // c) detalhes pela API: live agendada/ao vivo, horário, views, duração (1 unidade a cada 50 vídeos)
+  const ids = [...perChannel.values()].flat().map((e) => e.videoId!);
+  const details = new Map<string, YtVideo>();
+  if (env.YOUTUBE_API_KEY) {
+    for (let i = 0; i < ids.length; i += 50) {
+      try {
+        const r = await getJson<{ items: YtVideo[] }>(
+          `${YT}/videos?part=snippet,contentDetails,statistics,liveStreamingDetails&id=${ids.slice(i, i + 50).join(",")}&key=${env.YOUTUBE_API_KEY}`);
+        r.items.forEach((v) => details.set(v.id, v));
+      } catch (e) { rep.avisos.push("YouTube videos.list: " + (e as Error).message); }
+    }
+  }
+
+  // d) gravar
+  for (const s of ready) {
+    const entries = perChannel.get(s.id);
+    if (!entries) continue;
+    const rows = entries.map((e) => videoItem(s, e, details.get(e.videoId!)));
+    try {
+      if (acc) acc.items.push(...rows);
+      await D.upsert("items", rows);
+      await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
+      const lives = rows.filter((r) => r.kind === "live").length;
+      rep.canais[s.id] = `${rows.length} vídeos${lives ? `, ${lives} live(s)` : ""}`;
+    } catch (e) { rep.canais[s.id] = "ERRO ao gravar: " + (e as Error).message; }
+  }
+
+  // e) 1 vez por dia: inscritos e novo ranking dos canais
+  if (daily && env.YOUTUBE_API_KEY && ready.length) {
+    try {
+      const r = await getJson<{ items: { id: string; statistics?: { subscriberCount?: string } }[] }>(
+        `${YT}/channels?part=statistics&id=${ready.map((s) => s.yt_channel_id).join(",")}&key=${env.YOUTUBE_API_KEY}`);
+      const subs = new Map(r.items.map((c) => [c.id, Number(c.statistics?.subscriberCount ?? 0)]));
+      const ordered = chans.filter((c) => !c.custom).sort((a, b) => (subs.get(b.yt_channel_id ?? "") ?? -1) - (subs.get(a.yt_channel_id ?? "") ?? -1));
+      await Promise.all(ordered.map((s, i) => D.patchSource(s.id, { rank: i + 1, yt_subscribers: subs.get(s.yt_channel_id ?? "") ?? null })));
+      rep.avisos.push("Ranking de canais atualizado pelos inscritos.");
+    } catch (e) { rep.avisos.push("Inscritos: " + (e as Error).message); }
+  }
+}
+
+// ---------- 3. Jogos ----------
+// Jogos da temporada inteira e o resumo de cada jogo vêm do site da ESPN (grátis, sem chave):
+// estádio, cidade, gols com minuto e autor, cartões, escalações e substituições.
+// A tabela do Brasileirão, a rodada e o árbitro vêm do football-data.org.
+export const ESPN_TEAM_ID = "6273";
+export const ESPN_LEAGUES: { slug: string; name: string }[] = [
+  { slug: "bra.1", name: "Brasileirão" },
+  { slug: "bra.copa_do_brazil", name: "Copa do Brasil" },
+  { slug: "conmebol.libertadores", name: "Libertadores" },
+  { slug: "conmebol.sudamericana", name: "Sul-Americana" },
+  { slug: "bra.camp.gaucho", name: "Gauchão" },
+];
+const ESPN = "https://site.api.espn.com/apis/site/v2/sports/soccer";
+
+type EspnCompetitor = { homeAway: "home" | "away"; team: { id?: string; displayName?: string; shortDisplayName?: string; logos?: { href: string }[]; logo?: string };
+  score?: { value?: number; displayValue?: string } | string | null };
+export type EspnEvent = {
+  id: string; date: string; seasonType?: { name?: string };
+  competitions: { venue?: { fullName?: string; address?: { city?: string } }; status?: { type?: { state?: string; name?: string; completed?: boolean } };
+    competitors: EspnCompetitor[]; notes?: { headline?: string }[] }[];
+};
+
+const CITY_FIX: Record<string, string> = { "Sao Paulo": "São Paulo", "Belem": "Belém", "Braganca Paulista": "Bragança Paulista", "Goiania": "Goiânia",
+  "Florianopolis": "Florianópolis", "Chapeco": "Chapecó", "Cuiaba": "Cuiabá", "Maceio": "Maceió", "Vitoria": "Vitória", "Ribeirao Preto": "Ribeirão Preto",
+  "Caxias do Sul": "Caxias do Sul", "Asuncion": "Assunção", "Bogota": "Bogotá", "Medellin": "Medellín", "Cordoba": "Córdoba" };
+const ROUND_PT: [RegExp, string][] = [[/semi/i, "Semifinal"], [/quarter/i, "Quartas de final"], [/round of 16|octavos/i, "Oitavas de final"],
+  [/round of 32/i, "1/16 de final"], [/knockout round playoff/i, "Playoffs"], [/group/i, "Fase de grupos"], [/^finals?$|playoffs?$/i, "Final"],
+  [/third round|3rd round/i, "3ª fase"], [/second round|2nd round/i, "2ª fase"], [/first round|1st round/i, "1ª fase"], [/regular season|first stage/i, "Fase de classificação"]];
+
+export function roundPt(name: string | undefined): string | null {
+  if (!name) return null;
+  for (const [re, pt] of ROUND_PT) if (re.test(name.trim())) return pt;
+  return null;
+}
+function scoreOf(c: EspnCompetitor): number | null {
+  const s = c.score;
+  if (s == null) return null;
+  const v = typeof s === "string" ? Number(s) : s.value ?? Number(s.displayValue);
+  return Number.isFinite(v) ? Number(v) : null;
+}
+export function espnStatus(t: { state?: string; name?: string; completed?: boolean } | undefined): string {
+  if (!t) return "TIMED";
+  if (/postponed/i.test(t.name ?? "")) return "POSTPONED";
+  if (/cancel|abandon/i.test(t.name ?? "")) return "CANCELLED";
+  if (t.completed || t.state === "post") return "FINISHED";
+  if (t.state === "in") return /half_?time/i.test(t.name ?? "") ? "PAUSED" : "IN_PLAY"; // STATUS_HALFTIME (não STATUS_FIRST_HALF/SECOND_HALF)
+  return "TIMED";
+}
+export function espnMatchRow(ev: EspnEvent, competition: string) {
+  const c = ev.competitions[0];
+  const home = c.competitors.find((x) => x.homeAway === "home")!, away = c.competitors.find((x) => x.homeAway === "away")!;
+  const status = espnStatus(c.status?.type);
+  const played = status === "FINISHED" || status === "IN_PLAY" || status === "PAUSED";
+  const name = (x: EspnCompetitor) => x.team.shortDisplayName ?? x.team.displayName ?? "?";
+  const logo = (x: EspnCompetitor) => x.team.logos?.[0]?.href ?? x.team.logo ?? null;
+  const city = c.venue?.address?.city ?? null;
+  return {
+    id: Number(ev.id), competition, round: roundPt(ev.seasonType?.name),
+    home_team: name(home), away_team: name(away), home_logo: logo(home), away_logo: logo(away),
+    kickoff_at: ev.date, venue: c.venue?.fullName ?? null, city: city ? (CITY_FIX[city] ?? city) : null, status,
+    home_goals: played ? scoreOf(home) : null, away_goals: played ? scoreOf(away) : null,
+    note: c.notes?.[0]?.headline ?? null, updated_at: new Date().toISOString(),
+  };
+}
+
+// ----- resumo do jogo -----
+export type MatchEvent = { min: string; side: "home" | "away" | null;
+  type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType; player: string; other?: string | null };
+/** Marcos do jogo (sem jogador): início, intervalo, 2º tempo, fim do tempo normal, prorrogação e pênaltis. */
+export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
+/** Situação do jogo ao vivo, gravada pelo modo "ao vivo" (a cada minuto durante o jogo). */
+export type LiveInfo = { clock: string | null; period: number | null; state: string | null; done: boolean; at: string };
+export type Player = { n: string | null; name: string; pos: string; in?: string | null; out?: string | null; goals?: number; card?: "amarelo" | "vermelho" | null };
+export type Lineup = { team: string; formation: string | null; starters: Player[]; bench: Player[] };
+export type TeamStats = Partial<Record<(typeof STAT_KEYS)[number], number>>;
+export type MatchDetails = { v: number; events: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null }; attendance: number | null;
+  stats: { home: TeamStats | null; away: TeamStats | null }; live?: LiveInfo };
+/** Versão do formato do resumo: subir quando mudar, para o coletor baixar de novo os jogos antigos. */
+export const DETAILS_V = 2;
+export const STAT_KEYS = ["possessionPct", "totalShots", "shotsOnTarget", "wonCorners", "foulsCommitted", "yellowCards", "redCards",
+  "offsides", "saves", "accuratePasses", "totalPasses"] as const;
+
+type EspnSummary = {
+  header?: { competitions?: { competitors?: { homeAway: string; score?: string; team?: { id?: string; displayName?: string } }[];
+    status?: { displayClock?: string; period?: number; type?: { state?: string; name?: string; completed?: boolean; detail?: string; shortDetail?: string } } }[] };
+  keyEvents?: { type?: { text?: string; type?: string }; clock?: { displayValue?: string }; team?: { id?: string; displayName?: string }; participants?: { athlete?: { displayName?: string } }[] }[];
+  rosters?: { homeAway?: string; team?: { id?: string; displayName?: string }; formation?: string;
+    roster?: { jersey?: string; starter?: boolean; subbedIn?: boolean; subbedOut?: boolean; athlete?: { displayName?: string }; position?: { abbreviation?: string; name?: string } }[] }[];
+  gameInfo?: { attendance?: number };
+  boxscore?: { teams?: { homeAway?: string; team?: { id?: string; displayName?: string }; statistics?: { name?: string; displayValue?: string }[] }[] };
+};
+
+export function posPt(abbr = "", name = ""): string {
+  const a = abbr.toUpperCase(), n = name.toLowerCase();
+  if (a === "G" || n.includes("goalkeeper")) return "GOL";
+  if (n.includes("defender") || /^(D|CD|CB|LB|RB|WB)/.test(a)) return "DEF";
+  if (n.includes("midfield") || /^(M|DM|CM|AM|LM|RM)/.test(a)) return "MEI";
+  if (n.includes("forward") || n.includes("striker") || /^(F|CF|ST|LW|RW|A)/.test(a)) return "ATA";
+  return a || "—";
+}
+export function periodType(slug = "", text = ""): PeriodType | null {
+  const t = (slug + " " + text).toLowerCase();
+  if (/kickoff|kick-off/.test(t)) return "inicio";
+  if (/halftime|half-time/.test(t)) return "intervalo";
+  if (/start-2nd-half|start 2nd half|second half begins/.test(t)) return "segundo_tempo";
+  if (/end-regular-time|end regular time/.test(t)) return "fim_tempo";
+  if (/extra-time|extra time/.test(t) && /start|begin/.test(t)) return "prorrogacao";
+  if (/shootout/.test(t) && /start|begin/.test(t)) return "penaltis";
+  return null;
+}
+function eventType(text: string): MatchEvent["type"] | null {
+  const t = text.toLowerCase();
+  if (t.includes("own goal")) return "contra";
+  if (t.includes("penalty") && (t.includes("missed") || t.includes("saved"))) return "penalti_perdido";
+  if (t.includes("penalty") && (t.includes("scored") || t.includes("goal"))) return "penalti";
+  if (t === "goal" || t.startsWith("goal")) return "gol";
+  if (t.includes("red") || t.includes("second yellow")) return "vermelho";
+  if (t.includes("yellow")) return "amarelo";
+  if (t.includes("substitution")) return "sub";
+  return null;
+}
+export function summaryToDetails(s: EspnSummary): MatchDetails {
+  const comps = s.header?.competitions?.[0]?.competitors ?? [];
+  const sideOf = (team?: { id?: string; displayName?: string }): "home" | "away" | null => {
+    const c = comps.find((x) => (team?.id && x.team?.id === team.id) || (team?.displayName && x.team?.displayName === team.displayName));
+    return c ? (c.homeAway === "home" ? "home" : "away") : null;
+  };
+  const events: MatchEvent[] = [];
+  for (const e of s.keyEvents ?? []) {
+    const period = periodType(e.type?.type, e.type?.text);
+    if (period) { if (!events.some((x) => x.type === period)) events.push({ min: e.clock?.displayValue ?? "", side: null, type: period, player: "" }); continue; }
+    const type = eventType(e.type?.text ?? ""); const side = sideOf(e.team);
+    const names = (e.participants ?? []).map((p) => p.athlete?.displayName ?? "").filter(Boolean);
+    if (!type || !side || !names.length) continue;
+    events.push({ min: e.clock?.displayValue ?? "", side, type, player: names[0], other: names[1] ?? null });
+  }
+  const lineup = (want: "home" | "away"): Lineup | null => {
+    const r = (s.rosters ?? []).find((x) => (x.homeAway ? x.homeAway === want : sideOf(x.team) === want));
+    if (!r?.roster?.length) return null;
+    const mine = events.filter((e) => e.side === want);
+    const toPlayer = (p: NonNullable<typeof r.roster>[number]): Player => {
+      const name = p.athlete?.displayName ?? "?";
+      const subIn = mine.find((e) => e.type === "sub" && e.player === name);
+      const subOut = mine.find((e) => e.type === "sub" && e.other === name);
+      const goals = events.filter((e) => (e.type === "gol" || e.type === "penalti") && e.player === name && e.side === want).length;
+      const red = mine.some((e) => e.type === "vermelho" && e.player === name), yellow = mine.some((e) => e.type === "amarelo" && e.player === name);
+      return { n: p.jersey ?? null, name, pos: posPt(p.position?.abbreviation, p.position?.name), in: subIn?.min ?? null, out: subOut?.min ?? null,
+        goals: goals || undefined, card: red ? "vermelho" : yellow ? "amarelo" : null };
+    };
+    return { team: r.team?.displayName ?? "", formation: r.formation ?? null,
+      starters: r.roster.filter((p) => p.starter).map(toPlayer), bench: r.roster.filter((p) => !p.starter).map(toPlayer) };
+  };
+  const stats = (want: "home" | "away"): TeamStats | null => {
+    const b = (s.boxscore?.teams ?? []).find((x) => (x.homeAway ? x.homeAway === want : sideOf(x.team) === want));
+    if (!b?.statistics?.length) return null;
+    const out: TeamStats = {};
+    for (const st of b.statistics) {
+      const k = st.name as (typeof STAT_KEYS)[number];
+      const n = Number(st.displayValue);
+      if ((STAT_KEYS as readonly string[]).includes(k) && st.displayValue !== "" && Number.isFinite(n)) out[k] = n;
+    }
+    return Object.keys(out).length ? out : null;
+  };
+  return { v: DETAILS_V, events, lineups: { home: lineup("home"), away: lineup("away") }, attendance: s.gameInfo?.attendance || null,
+    stats: { home: stats("home"), away: stats("away") } };
+}
+
+type FdMatch = {
+  id: number; utcDate: string; status: string; matchday?: number | null; stage?: string;
+  referees?: { name?: string; type?: string }[];
+};
+/** Rodada e árbitro do football-data, ligados ao jogo da ESPN pelo horário de início. */
+export function fdExtras(list: FdMatch[]): Map<string, { round: string | null; referee: string | null }> {
+  const m = new Map<string, { round: string | null; referee: string | null }>();
+  for (const x of list) {
+    const ref = x.referees?.find((r) => !r.type || r.type === "REFEREE")?.name ?? null;
+    m.set(new Date(x.utcDate).toISOString(), { round: x.matchday ? `Rodada ${x.matchday}` : null, referee: ref });
+  }
+  return m;
+}
+
+async function collectMatches(env: Env, rep: Report, now: Date) {
+  const espnH = { "user-agent": UA, accept: "application/json" };
+  // 3a. calendário e resultados da temporada, por campeonato
+  const rows: ReturnType<typeof espnMatchRow>[] = [];
+  const season = now.getUTCFullYear();
+  for (const lg of ESPN_LEAGUES) {
+    for (const extra of ["", "&fixture=true"]) {
+      try {
+        const r = await getJson<{ events?: EspnEvent[] }>(`${ESPN}/${lg.slug}/teams/${ESPN_TEAM_ID}/schedule?season=${season}${extra}`, espnH);
+        for (const ev of r.events ?? []) if (ev.competitions?.[0]?.competitors?.length === 2) rows.push(espnMatchRow(ev, lg.name));
+      } catch (e) { rep.avisos.push(`Jogos ${lg.name}: ${(e as Error).message}`); }
+    }
+  }
+  const unique = [...new Map(rows.map((r) => [r.id, r])).values()];
+
+  // 3b. rodada e árbitro (football-data), quando disponível
+  if (env.FOOTBALL_DATA_KEY) {
+    try {
+      const fd = await getJson<{ matches: FdMatch[] }>(`https://api.football-data.org/v4/teams/${env.GREMIO_FD_TEAM_ID ?? "1767"}/matches?dateFrom=${season}-01-01&dateTo=${season}-12-31`,
+        { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
+      const ex = fdExtras(fd.matches);
+      for (const r of unique) {
+        const x = ex.get(new Date(r.kickoff_at).toISOString());
+        if (x) Object.assign(r, { round: x.round ?? r.round, referee: x.referee });
+      }
+    } catch (e) { rep.avisos.push("Árbitros/rodadas: " + (e as Error).message); }
+  }
+  for (const r of unique) if (!("referee" in r)) Object.assign(r, { referee: null });
+  if (!unique.length) { rep.jogos = "nenhum jogo encontrado"; return; }
+  await db(env).upsert("matches", unique);
+  await db(env).del("matches", `id=not.in.(${unique.map((r) => r.id).join(",")})`); // tira jogos que não existem mais na fonte
+  rep.jogos = `${unique.length} jogos`;
+
+  // 3c. resumo dos jogos encerrados (até 20 por vez, para não abusar do site)
+  const leagueOf = Object.fromEntries(ESPN_LEAGUES.map((l) => [l.name, l.slug]));
+  const recent = Date.now() - 3 * 86400000;
+  const need = unique.filter((r) => r.status === "FINISHED").sort((a, b) => b.kickoff_at.localeCompare(a.kickoff_at));
+  const have = await db(env).select<{ id: number; details_at: string | null; v: number | null }>("matches", "select=id,details_at,v:details->v&details=not.is.null");
+  const done = new Map(have.filter((h) => Number(h.v) >= DETAILS_V).map((h) => [h.id, h.details_at]));
+  const todo = need.filter((r) => !done.has(r.id) || (Date.parse(r.kickoff_at) > recent && Date.parse(done.get(r.id) ?? "") < Date.parse(r.kickoff_at) + 4 * 3600000)).slice(0, 20);
+  let ok = 0;
+  for (const r of todo) {
+    try {
+      const s = await getJson<EspnSummary>(`${ESPN}/${leagueOf[r.competition]}/summary?event=${r.id}`, espnH, 20000);
+      await db(env).patch("matches", `id=eq.${r.id}`, { details: summaryToDetails(s), details_at: new Date().toISOString() });
+      ok++;
+    } catch (e) { rep.avisos.push(`Resumo do jogo ${r.id}: ${(e as Error).message}`); }
+  }
+  if (todo.length) rep.jogos += `, ${ok} resumos`;
+
+  await collectOtherStandings(env, rep, now);
+
+  // 3d. tabela de classificação do Brasileirão (football-data)
+  if (!env.FOOTBALL_DATA_KEY) return;
+  try {
+    const st = await getJson<{ standings: { type: string; table: FdRow[] }[] }>("https://api.football-data.org/v4/competitions/BSA/standings", { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
+    const total = st.standings.find((s) => s.type === "TOTAL")?.table ?? [];
+    await db(env).upsert("standings", total.map(standingRow), "position");
+    rep.jogos += `, tabela com ${total.length} times`;
+  } catch (e) { rep.jogos += ", ERRO na tabela: " + (e as Error).message; }
+}
+
+// 3e. classificação dos outros campeonatos com grupos/tabela (ESPN): Gauchão, Libertadores, Sul-Americana
+const ESPN_STANDINGS = "https://site.api.espn.com/apis/v2/sports/soccer";
+type EspnStandEntry = { team: { id?: string; displayName?: string; logos?: { href: string }[] }; stats: { name: string; value?: number }[] };
+type EspnStandings = { children?: { name?: string; standings?: { entries?: EspnStandEntry[] } }[] };
+export function groupPt(name: string): string {
+  const g = name.match(/group\s+([A-Z0-9]+)/i);
+  return g ? `Grupo ${g[1].toUpperCase()}` : "";
+}
+export function espnStandingRows(competition: string, st: EspnStandings) {
+  const rows: Record<string, unknown>[] = [];
+  for (const c of st.children ?? []) {
+    const grp = groupPt(c.name ?? "");
+    const entries = (c.standings?.entries ?? []).map((e) => {
+      const v = (n: string) => Number(e.stats.find((x) => x.name === n)?.value ?? 0);
+      return { e, v };
+    }).sort((a, b) => (a.v("rank") || 99) - (b.v("rank") || 99) || b.v("points") - a.v("points"));
+    entries.forEach(({ e, v }, i) => {
+      const name = e.team.displayName ?? "?";
+      rows.push({
+        competition, grp, position: v("rank") || i + 1, team_id: Number(e.team.id) || null, team: name, crest: e.team.logos?.[0]?.href ?? null,
+        played: v("gamesPlayed"), won: v("wins"), draw: v("ties"), lost: v("losses"), points: v("points"),
+        goals_for: v("pointsFor"), goals_against: v("pointsAgainst"), goal_diff: v("pointDifferential"),
+        form: null, is_gremio: GREMIO_RE.test(name), updated_at: new Date().toISOString(),
+      });
+    });
+  }
+  return rows;
+}
+async function collectOtherStandings(env: Env, rep: Report, now: Date) {
+  const y = now.getUTCFullYear();
+  const espnH = { "user-agent": UA, accept: "application/json" };
+  for (const lg of ESPN_LEAGUES.filter((l) => ["Gauchão", "Libertadores", "Sul-Americana"].includes(l.name))) {
+    try {
+      // a ESPN às vezes guarda o campeonato do ano Y como "temporada Y-1" (caso do Gauchão)
+      let st = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y}`, espnH);
+      if (!st.children?.length) {
+        const prev = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y - 1}`, espnH);
+        if (prev.children?.some((c) => (c.name ?? "").includes(String(y)))) st = prev;
+      }
+      const rows = espnStandingRows(lg.name, st);
+      if (!rows.some((r) => r.is_gremio)) continue; // o Grêmio não jogou esse campeonato neste ano
+      await db(env).del("standings_groups", `competition=eq.${encodeURIComponent(lg.name)}`);
+      await db(env).upsert("standings_groups", rows, "competition,grp,position");
+      rep.jogos += `, ${lg.name}: ${rows.length} times`;
+    } catch (e) { rep.avisos.push(`Classificação ${lg.name}: ${(e as Error).message}`); }
+  }
+}
+
+type FdRow = {
+  position: number; team: { id: number; name?: string; shortName?: string; crest?: string };
+  playedGames: number; form?: string | null; won: number; draw: number; lost: number;
+  points: number; goalsFor: number; goalsAgainst: number; goalDifference: number;
+};
+export function standingRow(r: FdRow) {
+  const name = r.team.shortName ?? r.team.name ?? "?";
+  return {
+    position: r.position, team_id: r.team.id, team: name, crest: r.team.crest ?? null,
+    played: r.playedGames, won: r.won, draw: r.draw, lost: r.lost, points: r.points,
+    goals_for: r.goalsFor, goals_against: r.goalsAgainst, goal_diff: r.goalDifference,
+    form: r.form ?? null, is_gremio: GREMIO_RE.test(name) || GREMIO_RE.test(r.team.name ?? ""),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+// ---------- 5. Jogo ao vivo ----------
+// O agendamento "jogo-ao-vivo" chama o coletor a cada minuto com ?aovivo=1. Só trabalha quando há jogo do
+// Grêmio entre 90 min antes e 4 h depois do início: atualiza placar, situação (minuto, intervalo, fim),
+// lances e escalações, e cria os avisos (notificações) de escalação, início, intervalo, 2º tempo, gols,
+// cartões e fim de jogo. Assim que o jogo termina, o app já mostra o próximo jogo.
+export type LiveMatch = {
+  id: number; competition: string; home_team: string; away_team: string; kickoff_at: string; status: string;
+  home_goals: number | null; away_goals: number | null; details: MatchDetails | null;
+};
+export type Alert = {
+  key: string; kind: "noticia" | "video" | "live" | "jogo"; source_id?: string | null; match_id?: number | null;
+  title: string; body?: string | null; url?: string | null; sent_at?: string | null;
+};
+const isGremio = (name: string) => /gr[eê]mio/i.test(name);
+export const APP_URL = "https://borgesvagnervbs-ux.github.io/APP-GREMIO";
+
+/** Situação atual de um jogo a partir do resumo da ESPN. */
+export function liveFromSummary(s: EspnSummary, now = new Date()) {
+  const c = s.header?.competitions?.[0];
+  const status = espnStatus(c?.status?.type);
+  const played = status === "FINISHED" || status === "IN_PLAY" || status === "PAUSED";
+  const score = (side: string) => {
+    const v = Number(c?.competitors?.find((x) => x.homeAway === side)?.score);
+    return played && Number.isFinite(v) ? v : null;
+  };
+  const det = summaryToDetails(s);
+  const clock = status === "PAUSED" ? "Intervalo" : status === "FINISHED" ? "Encerrado" : status === "IN_PLAY" ? (c?.status?.displayClock ?? null) : null;
+  det.live = { clock, period: c?.status?.period ?? null, state: c?.status?.type?.state ?? null, done: status === "FINISHED", at: now.toISOString() };
+  return { status, home_goals: score("home"), away_goals: score("away"), details: det };
+}
+
+/** Avisos do jogo a partir da situação atual. Cada aviso tem uma chave única: repetir não gera aviso duplicado. */
+export function matchAlerts(m: LiveMatch, cur: { status: string; home_goals: number | null; away_goals: number | null; details: MatchDetails }): Alert[] {
+  const out: Alert[] = [];
+  const g = isGremio(m.home_team) ? "home" : "away";
+  const placar = `${m.home_team} ${cur.home_goals ?? 0} x ${cur.away_goals ?? 0} ${m.away_team}`;
+  const jogo = `${m.home_team} x ${m.away_team}`;
+  const url = `${APP_URL}/jogo/${m.id}`;
+  const add = (k: string, title: string, body: string) => out.push({ key: `m${m.id}:${k}`, kind: "jogo", match_id: m.id, title, body, url });
+  const d = cur.details, ev = d.events ?? [];
+  const mine = d.lineups?.[g];
+  if (mine?.starters?.length) {
+    add("escalacao", "Escalação do Grêmio confirmada", `${mine.formation ? mine.formation + ": " : ""}${mine.starters.map((p) => p.name.split(" ").slice(-1)[0]).join(", ")}`);
+  }
+  const started = ["IN_PLAY", "PAUSED", "FINISHED"].includes(cur.status);
+  if (started || ev.some((e) => e.type === "inicio")) add("inicio", "Começou o jogo!", `${jogo} · ${m.competition}`);
+  if (cur.status === "PAUSED" || ev.some((e) => e.type === "intervalo")) add("intervalo", "Fim do 1º tempo", placar);
+  if (ev.some((e) => e.type === "segundo_tempo")) add("segundo_tempo", "Começou o 2º tempo", placar);
+  const seen = new Map<string, number>();
+  for (const e of ev) {
+    if (!["gol", "penalti", "contra", "amarelo", "vermelho"].includes(e.type) || !e.side) continue;
+    const k = `${e.type}:${e.player}`; const n = (seen.get(k) ?? 0) + 1; seen.set(k, n);
+    const team = e.side === "home" ? m.home_team : m.away_team;
+    // na ESPN, o time de um gol contra já é o time beneficiado (quem ganhou o gol)
+    const scorer = e.side;
+    if (e.type === "gol" || e.type === "penalti" || e.type === "contra") {
+      const ours = scorer === g;
+      const how = e.type === "penalti" ? " (pênalti)" : e.type === "contra" ? " (contra)" : "";
+      add(`${k}:${n}`, ours ? "GOL DO GRÊMIO! ⚽" : `Gol do ${scorer === "home" ? m.home_team : m.away_team}`, `${e.min} ${e.player}${how} · ${placar}`);
+    } else {
+      add(`${k}:${n}`, e.type === "vermelho" ? "Cartão vermelho" : "Cartão amarelo", `${e.min} ${e.player} (${team}) · ${placar}`);
+    }
+  }
+  if (cur.status === "FINISHED") add("fim", "Fim de jogo", placar);
+  return out;
+}
+
+export async function runLive(env: Env, now = new Date()): Promise<Record<string, unknown>> {
+  const D = db(env);
+  const from = new Date(now.getTime() - 4 * 3600_000).toISOString(), to = new Date(now.getTime() + 90 * 60_000).toISOString();
+  const rows = await D.select<LiveMatch>("matches",
+    `select=id,competition,home_team,away_team,kickoff_at,status,home_goals,away_goals,details&kickoff_at=gte.${from}&kickoff_at=lte.${to}`);
+  const todo = rows.filter((m) => !["POSTPONED", "CANCELLED"].includes(m.status) && !(m.status === "FINISHED" && m.details?.live?.done));
+  const rep: Record<string, unknown> = { jogos: todo.map((m) => m.id) };
+  if (!todo.length) return { ...rep, avisos: await sendPending(env, now) };
+  const leagueOf = Object.fromEntries(ESPN_LEAGUES.map((l) => [l.name, l.slug]));
+  const alerts: Alert[] = [];
+  for (const m of todo) {
+    try {
+      const s = await getJson<EspnSummary>(`${ESPN}/${leagueOf[m.competition]}/summary?event=${m.id}`, { "user-agent": UA, accept: "application/json" }, 20000);
+      const cur = liveFromSummary(s, now);
+      await D.patch("matches", `id=eq.${m.id}`, { ...cur, details_at: now.toISOString(), updated_at: now.toISOString() });
+      const list = matchAlerts(m, cur);
+      // primeira vez que o modo ao vivo vê um jogo já começado: guarda os avisos como "já enviados" (não dispara tudo de uma vez)
+      const firstLook = !m.details?.live && cur.status !== "TIMED";
+      alerts.push(...list.map((a) => firstLook ? { ...a, sent_at: now.toISOString() } : a));
+      rep[String(m.id)] = `${cur.status} ${cur.home_goals ?? "-"}x${cur.away_goals ?? "-"} ${cur.details.live?.clock ?? ""}`.trim();
+    } catch (e) { rep[String(m.id)] = "ERRO: " + (e as Error).message; }
+  }
+  await D.insertIgnore("alerts", alerts);
+  return { ...rep, avisos: await sendPending(env, now) };
+}
+
+// ---------- 6. Avisos de notícias, vídeos e lives ----------
+/** Avisos para o que é novo: notícia/vídeo publicado há pouco, live que começou e lista de relacionados do Grêmio. */
+export function itemAlerts(items: Item[], fresh: Set<string>, sources: Source[], now: Date, nextMatch: { id: number; kickoff_at: string } | null): Alert[] {
+  const byId = new Map(sources.map((s) => [s.id, s]));
+  const out: Alert[] = [];
+  for (const it of items) {
+    const src = byId.get(it.source_id); const name = src?.name ?? it.source_id;
+    const age = now.getTime() - Date.parse(it.published_at);
+    if (it.kind === "live" && it.live_status === "live") {
+      out.push({ key: `l:${it.id}`, kind: "live", source_id: it.source_id, title: `${name} está ao vivo`, body: it.title, url: `${APP_URL}/video/${it.yt_video_id ?? it.id.replace(/^v_/, "")}` });
+      continue;
+    }
+    if (!fresh.has(it.id) || age > 3 * 3600_000) continue;
+    if (it.kind === "noticia") {
+      out.push({ key: `n:${it.id}`, kind: "noticia", source_id: it.source_id, title: name, body: it.title, url: it.url });
+      if (nextMatch && /relacionad/i.test(it.title) && GREMIO_RE.test(it.title + " " + (src?.gremio_only ? "grêmio" : "")) &&
+        Date.parse(nextMatch.kickoff_at) - now.getTime() < 36 * 3600_000) {
+        out.push({ key: `m${nextMatch.id}:relacionados`, kind: "jogo", match_id: nextMatch.id, title: "Saiu a lista de relacionados", body: it.title, url: it.url });
+      }
+    } else if (it.kind === "video") {
+      out.push({ key: `v:${it.id}`, kind: "video", source_id: it.source_id, title: `Novo vídeo · ${name}`, body: it.title, url: `${APP_URL}/video/${it.yt_video_id ?? it.id.replace(/^v_/, "")}` });
+    }
+  }
+  return out;
+}
+
+// ---------- 7. Envio das notificações (Web Push e Expo) ----------
+export type PushSub = {
+  id: string; kind: "web" | "expo"; endpoint: string; p256dh: string | null; auth: string | null;
+  sites: string[]; channels: string[]; opts: { noticias?: boolean; videos?: boolean; jogo?: boolean } | null;
+};
+type StoredAlert = Alert & { id: number; created_at: string };
+
+/** Quais avisos vão para cada inscrito: jogo para todos que querem; notícias/vídeos só das fontes escolhidas. */
+export function alertsFor(sub: PushSub, alerts: StoredAlert[]): StoredAlert[] {
+  const o = sub.opts ?? {};
+  return alerts.filter((a) => a.kind === "jogo" ? o.jogo !== false
+    : a.kind === "noticia" ? o.noticias !== false && sub.sites.includes(a.source_id ?? "")
+    : o.videos !== false && sub.channels.includes(a.source_id ?? ""));
+}
+/** Junta as mensagens: avisos do jogo saem um a um; muitas notícias/vídeos de uma vez viram um resumo só. */
+export function messagesFor(list: StoredAlert[]): { title: string; body: string; url: string; tag: string }[] {
+  const jogo = list.filter((a) => a.kind === "jogo"), rest = list.filter((a) => a.kind !== "jogo");
+  const msgs = jogo.map((a) => ({ title: a.title, body: a.body ?? "", url: a.url ?? APP_URL, tag: a.key }));
+  if (rest.length > 3) {
+    msgs.push({ title: `${rest.length} novidades das suas fontes`, body: rest.slice(0, 4).map((a) => "• " + (a.body ?? a.title)).join("\n"), url: `${APP_URL}/inicio`, tag: "resumo" });
+  } else msgs.push(...rest.map((a) => ({ title: a.title, body: a.body ?? "", url: a.url ?? APP_URL, tag: a.key })));
+  return msgs;
+}
+
+const b64u = (b: ArrayBuffer | Uint8Array) => {
+  const u = b instanceof Uint8Array ? b : new Uint8Array(b);
+  let s = ""; for (const x of u) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const ub64 = (s: string): Bytes => {
+  const t = s.replace(/-/g, "+").replace(/_/g, "/"); const p = t + "=".repeat((4 - (t.length % 4)) % 4);
+  return Uint8Array.from(atob(p), (c) => c.charCodeAt(0));
+};
+type Bytes = Uint8Array<ArrayBuffer>;
+const cat = (...a: Uint8Array[]): Bytes => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+const utf8 = (s: string): Bytes => new Uint8Array(new TextEncoder().encode(s));
+async function hkdf(salt: Bytes, ikm: Bytes, info: Bytes, bytes: number): Promise<Bytes> {
+  const k = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, k, bytes * 8));
+}
+/** Criptografa a mensagem para o navegador (RFC 8291, aes128gcm). */
+export async function encryptPush(payload: Uint8Array, p256dh: string, auth: string, salt: Bytes = crypto.getRandomValues(new Uint8Array(16))) {
+  const ua = ub64(p256dh), secret = ub64(auth);
+  const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]) as CryptoKeyPair;
+  const asPub = new Uint8Array(await crypto.subtle.exportKey("raw", eph.publicKey));
+  const uaKey = await crypto.subtle.importKey("raw", ua, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: uaKey }, eph.privateKey, 256));
+  const ikm = await hkdf(secret, shared, cat(utf8("WebPush: info\0"), ua, asPub), 32);
+  const cek = await hkdf(salt, ikm, utf8("Content-Encoding: aes128gcm\0"), 16);
+  const nonce = await hkdf(salt, ikm, utf8("Content-Encoding: nonce\0"), 12);
+  const key = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, cat(payload, new Uint8Array([2]))));
+  const rs = new Uint8Array([0, 0, 16, 0]); // 4096
+  return cat(salt, rs, new Uint8Array([asPub.length]), asPub, ct);
+}
+/** Assinatura VAPID (RFC 8292): prova para o serviço de push que a mensagem vem do nosso servidor. */
+export async function vapidAuth(endpoint: string, jwk: JsonWebKey, now = Date.now()) {
+  const aud = new URL(endpoint).origin;
+  const head = b64u(utf8(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const body = b64u(utf8(JSON.stringify({ aud, exp: Math.floor(now / 1000) + 12 * 3600, sub: APP_URL })));
+  const key = await crypto.subtle.importKey("jwk", { ...jwk, key_ops: ["sign"], ext: true }, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, utf8(`${head}.${body}`)));
+  const pub = b64u(cat(new Uint8Array([4]), ub64(jwk.x!), ub64(jwk.y!)));
+  return `vapid t=${head}.${body}.${b64u(sig)}, k=${pub}`;
+}
+async function sendOne(env: Env, sub: PushSub, msg: { title: string; body: string; url: string; tag: string }, urgent: boolean): Promise<"ok" | "gone" | string> {
+  if (sub.kind === "expo") {
+    const r = await fetch("https://exp.host/--/api/v2/push/send", { method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ to: sub.endpoint, title: msg.title, body: msg.body, data: { url: msg.url }, sound: "default", priority: urgent ? "high" : "default" }) });
+    const j = await r.json().catch(() => ({})) as { data?: { status?: string; details?: { error?: string } } };
+    if (j.data?.details?.error === "DeviceNotRegistered") return "gone";
+    return r.ok && j.data?.status !== "error" ? "ok" : `expo ${r.status}`;
+  }
+  if (!env.VAPID_PRIVATE_JWK || !sub.p256dh || !sub.auth) return "sem chave";
+  const body = await encryptPush(utf8(JSON.stringify(msg)), sub.p256dh, sub.auth);
+  const r = await fetch(sub.endpoint, { method: "POST", body, headers: {
+    authorization: await vapidAuth(sub.endpoint, JSON.parse(env.VAPID_PRIVATE_JWK)), "content-encoding": "aes128gcm",
+    "content-type": "application/octet-stream", ttl: urgent ? "600" : "21600", urgency: urgent ? "high" : "normal", topic: msg.tag.replace(/[^\w-]/g, "").slice(0, 32) } });
+  if (r.status === 404 || r.status === 410) return "gone";
+  return r.ok ? "ok" : `HTTP ${r.status} ${(await r.text()).slice(0, 120)}`;
+}
+/** Envia os avisos pendentes. Cada aviso é "reservado" antes (sent_at), então duas execuções ao mesmo tempo não mandam em dobro. */
+export async function sendPending(env: Env, now = new Date()): Promise<string> {
+  const D = db(env);
+  const since = new Date(now.getTime() - 2 * 3600_000).toISOString();
+  const pend = await D.select<StoredAlert>("alerts", `select=id&sent_at=is.null&created_at=gte.${since}&order=id&limit=300`);
+  if (!pend.length) return "nenhum aviso novo";
+  const claimed = await D.claim<StoredAlert>("alerts", `id=in.(${pend.map((a) => a.id).join(",")})&sent_at=is.null`, { sent_at: now.toISOString() });
+  if (!claimed.length) return "nenhum aviso novo";
+  claimed.sort((a, b) => a.id - b.id);
+  // a chave das notificações fica num segredo da função ou na tabela app_config (só o servidor lê)
+  if (!env.VAPID_PRIVATE_JWK) {
+    const c = await D.select<{ value: string }>("app_config", "select=value&key=eq.vapid_private_jwk").catch(() => []);
+    if (c[0]) env = { ...env, VAPID_PRIVATE_JWK: c[0].value };
+  }
+  const subs = await D.select<PushSub>("push_subs", "select=id,kind,endpoint,p256dh,auth,sites,channels,opts&limit=5000");
+  let sent = 0, gone = 0; const errs: string[] = [];
+  await Promise.all(subs.map(async (sub) => {
+    const msgs = messagesFor(alertsFor(sub, claimed));
+    for (const msg of msgs) {
+      try {
+        const r = await sendOne(env, sub, msg, msg.tag.startsWith("m"));
+        if (r === "ok") sent++;
+        else if (r === "gone") { gone++; await D.del("push_subs", `id=eq.${encodeURIComponent(sub.id)}`); break; }
+        else errs.push(r);
+      } catch (e) { errs.push((e as Error).message); }
+    }
+  }));
+  return `${claimed.length} avisos, ${sent} notificações enviadas${gone ? `, ${gone} inscrições vencidas removidas` : ""}${errs.length ? `, erros: ${errs.slice(0, 3).join(" | ")}` : ""}`;
+}
+
+// ---------- 8. Busca de outros sites e canais (pedida pelo app) ----------
+export type Found = { tipo: "site" | "canal"; name: string; domain?: string; channel_id?: string; thumb?: string | null; subs?: number | null; detail?: string | null; exists_id?: string | null };
+
+/** Fontes que aparecem no Google Notícias quando se busca "Grêmio + termo". */
+export function sitesFromGoogle(xml: string, q: string): Found[] {
+  const by = new Map<string, { name: string; n: number }>();
+  for (const m of xml.matchAll(/<source url="([^"]+)">([^<]+)<\/source>/g)) {
+    let host = ""; try { host = new URL(decodeEntities(m[1])).hostname.replace(/^www\./, ""); } catch { continue; }
+    const cur = by.get(host) ?? { name: decodeEntities(m[2]).trim(), n: 0 }; cur.n++; by.set(host, cur);
+  }
+  const words = q.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").split(/\s+/).filter((w) => w.length > 2);
+  const score = (host: string, name: string) => {
+    const hay = (host + " " + name).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    return words.filter((w) => hay.includes(w)).length;
+  };
+  return [...by.entries()]
+    .map(([domain, v]) => ({ tipo: "site" as const, name: v.name, domain, detail: `${domain} · ${v.n} notícia(s) recentes sobre o Grêmio`, s: score(domain, v.name), n: v.n }))
+    .sort((a, b) => b.s - a.s || b.n - a.n).slice(0, 8)
+    .map(({ s: _s, n: _n, ...f }) => f);
+}
+export function domainOf(q: string): string | null {
+  const t = q.trim().toLowerCase();
+  if (!/^(https?:\/\/)?([a-z0-9-]+\.)+[a-z]{2,}(\/.*)?$/.test(t)) return null;
+  try { return new URL(t.startsWith("http") ? t : "https://" + t).hostname.replace(/^www\./, ""); } catch { return null; }
+}
+
+async function searchSources(env: Env, tipo: "site" | "canal", q: string): Promise<Found[]> {
+  const D = db(env);
+  q = q.trim().slice(0, 80);
+  if (q.length < 2) return [];
+  const chave = `${tipo}:${q.toLowerCase()}`;
+  const cached = await D.select<{ resultado: Found[]; criado_em: string }>("busca_cache", `select=resultado,criado_em&chave=eq.${encodeURIComponent(chave)}`);
+  let found: Found[];
+  if (cached[0] && Date.now() - Date.parse(cached[0].criado_em) < 7 * 86400_000) found = cached[0].resultado;
+  else {
+    found = tipo === "site" ? await searchSites(q) : await searchChannels(env, q);
+    await D.upsert("busca_cache", [{ chave, resultado: found, criado_em: new Date().toISOString() }], "chave");
+  }
+  // marca o que já existe no app (para não criar a mesma fonte duas vezes)
+  const all = await D.select<Source>("sources", "select=id,domain,yt_channel_id&active=eq.true");
+  return found.map((f) => ({ ...f, exists_id: all.find((s) => (f.domain && s.domain === f.domain) || (f.channel_id && s.yt_channel_id === f.channel_id))?.id ?? null }));
+}
+async function searchSites(q: string): Promise<Found[]> {
+  const out: Found[] = [];
+  const dom = domainOf(q);
+  if (dom) out.push({ tipo: "site", name: dom, domain: dom, detail: "endereço digitado" });
+  const url = `https://news.google.com/rss/search?q=${encodeURIComponent(`Grêmio ${dom ? "site:" + dom : q}`)}&hl=pt-BR&gl=BR&ceid=BR:pt-419`;
+  try { for (const f of sitesFromGoogle(await getText(url), q)) if (!out.some((o) => o.domain === f.domain)) out.push(f); }
+  catch { /* Google fora do ar: devolve só o endereço digitado, se houver */ }
+  return out.slice(0, 8);
+}
+async function searchChannels(env: Env, q: string): Promise<Found[]> {
+  if (!env.YOUTUBE_API_KEY) return [];
+  const D = db(env);
+  const handle = q.match(/(?:youtube\.com\/)?@([\w.-]{3,})/i)?.[1];
+  const direct = q.match(/youtube\.com\/channel\/(UC[\w-]{20,})/i)?.[1];
+  let ids: string[] = [];
+  if (direct) ids = [direct];
+  else if (handle) {
+    const r = await getJson<{ items?: { id: string }[] }>(`${YT}/channels?part=id&forHandle=${encodeURIComponent("@" + handle)}&key=${env.YOUTUBE_API_KEY}`);
+    ids = (r.items ?? []).map((x) => x.id);
+  }
+  if (!ids.length) {
+    // a busca custa 100 da cota diária de 10.000: limite de 40 buscas novas por dia (o resto vem do cache)
+    const day = new Date(Date.now() - 86400_000).toISOString();
+    const recent = await D.select<{ chave: string }>("busca_cache", `select=chave&chave=like.canal:*&criado_em=gte.${day}&limit=100`);
+    if (recent.length >= 40) throw new Error("Muitas buscas de canais hoje. Tente de novo amanhã, ou cole o link do canal (youtube.com/@nome).");
+    const r = await getJson<{ items?: { id: { channelId?: string } }[] }>(
+      `${YT}/search?part=snippet&type=channel&maxResults=8&regionCode=BR&relevanceLanguage=pt&q=${encodeURIComponent(q)}&key=${env.YOUTUBE_API_KEY}`);
+    ids = (r.items ?? []).map((x) => x.id.channelId!).filter(Boolean);
+  }
+  if (!ids.length) return [];
+  const r = await getJson<{ items?: { id: string; snippet?: { title?: string; customUrl?: string; thumbnails?: Record<string, { url: string }> }; statistics?: { subscriberCount?: string } }[] }>(
+    `${YT}/channels?part=snippet,statistics&id=${ids.join(",")}&key=${env.YOUTUBE_API_KEY}`);
+  const byId = new Map((r.items ?? []).map((c) => [c.id, c]));
+  return ids.map((id) => byId.get(id)).filter(Boolean).map((c) => ({
+    tipo: "canal" as const, name: c!.snippet?.title ?? c!.id, channel_id: c!.id, detail: c!.snippet?.customUrl ?? null,
+    thumb: c!.snippet?.thumbnails?.default?.url ?? null, subs: c!.statistics?.subscriberCount ? Number(c!.statistics.subscriberCount) : null }));
+}
+
+/** Cadastra a fonte escolhida na busca (se ainda não existir) e já busca as novidades dela. */
+async function addSource(env: Env, f: Found): Promise<Source> {
+  const D = db(env);
+  const all = await D.select<Source>("sources", "select=*");
+  const same = all.find((s) => (f.domain && s.domain === f.domain) || (f.channel_id && s.yt_channel_id === f.channel_id));
+  if (same) {
+    if (!same.active) await D.patchSource(same.id, { active: true });
+    return { ...same, active: true };
+  }
+  if (all.filter((s) => (s as Source & { custom?: boolean }).custom).length >= 150) throw new Error("O app atingiu o limite de fontes extras.");
+  let src: Source & { custom: boolean };
+  if (f.tipo === "site") {
+    const domain = domainOf(f.domain ?? "");
+    if (!domain) throw new Error("Endereço de site inválido.");
+    src = { id: "s_" + stableId(domain).slice(0, 10), kind: "site", name: (f.name || domain).slice(0, 60), rank: 1000, active: true, domain, feed_url: null,
+      yt_query: null, yt_channel_id: null, yt_subscribers: null, gremio_only: false, custom: true };
+  } else {
+    if (!env.YOUTUBE_API_KEY || !/^UC[\w-]{20,}$/.test(f.channel_id ?? "")) throw new Error("Canal inválido.");
+    const r = await getJson<{ items?: { id: string; snippet?: { title?: string }; statistics?: { subscriberCount?: string } }[] }>(
+      `${YT}/channels?part=snippet,statistics&id=${f.channel_id}&key=${env.YOUTUBE_API_KEY}`);
+    const c = r.items?.[0]; if (!c) throw new Error("Canal não encontrado no YouTube.");
+    src = { id: "y_" + stableId(c.id).slice(0, 10), kind: "canal", name: (c.snippet?.title ?? f.name).slice(0, 60), rank: 1000, active: true, domain: null, feed_url: null,
+      yt_query: null, yt_channel_id: c.id, yt_subscribers: c.statistics?.subscriberCount ? Number(c.statistics.subscriberCount) : null, gremio_only: false, custom: true };
+  }
+  await D.upsert("sources", [src]);
+  // primeira coleta na hora, para o usuário já ver algo
+  const rep: Report = { sites: {}, canais: {}, jogos: "", limpeza: "", avisos: [] };
+  await (src.kind === "site" ? collectSites(env, [src], rep, 0) : collectChannels(env, [src], rep, false)).catch(() => {});
+  return src;
+}
+
+/** Guarda (ou atualiza) quem quer receber notificações, com as fontes escolhidas. */
+async function subscribe(env: Env, b: { endpoint?: string; keys?: { p256dh?: string; auth?: string }; expo_token?: string; sites?: string[]; channels?: string[]; opts?: PushSub["opts"] }) {
+  const kind = b.expo_token ? "expo" : "web";
+  const endpoint = b.expo_token ?? b.endpoint ?? "";
+  if (kind === "web" && (!/^https:\/\//.test(endpoint) || !b.keys?.p256dh || !b.keys?.auth)) throw new Error("Inscrição inválida.");
+  if (kind === "expo" && !/^Expo(nent)?PushToken\[/.test(endpoint)) throw new Error("Token inválido.");
+  const clean = (l?: string[]) => (Array.isArray(l) ? l.filter((x) => typeof x === "string").slice(0, 20) : []);
+  const o = b.opts ?? {};
+  await db(env).upsert("push_subs", [{ id: stableId(endpoint), kind, endpoint, p256dh: b.keys?.p256dh ?? null, auth: b.keys?.auth ?? null,
+    sites: clean(b.sites), channels: clean(b.channels), opts: { noticias: o.noticias !== false, videos: o.videos !== false, jogo: o.jogo !== false },
+    updated_at: new Date().toISOString() }]);
+}
+
+// ---------- Limpeza ----------
+// Apaga o que tem mais de 30 dias, mas guarda sempre os 20 mais recentes de cada site/canal
+// (se um portal ficar sem novidade, ainda aparece a última notícia dele sobre o Grêmio).
+// Notícias com mais de 1 ano saem sempre (ex.: as de 2018 do RSS antigo do ge).
+export function oldItemIds(rows: { id: string; source_id: string; kind: string; published_at: string }[], now: Date, keep = 20): string[] {
+  const month = now.getTime() - 30 * 86400_000, year = now.getTime() - 365 * 86400_000;
+  const seen = new Map<string, number>(), out: string[] = [];
+  for (const r of [...rows].sort((a, b) => b.published_at.localeCompare(a.published_at))) {
+    const k = r.source_id + "|" + r.kind, n = (seen.get(k) ?? 0) + 1; seen.set(k, n);
+    const t = Date.parse(r.published_at);
+    if (t < year || (t < month && n > keep)) out.push(r.id);
+  }
+  return out;
+}
+async function cleanOld(env: Env, now: Date): Promise<string> {
+  const D = db(env);
+  const rows = await D.select<{ id: string; source_id: string; kind: string; published_at: string }>("items", "select=id,source_id,kind,published_at&limit=20000");
+  const ids = oldItemIds(rows, now);
+  for (let i = 0; i < ids.length; i += 100) {
+    const part = ids.slice(i, i + 100).map((x) => `"${x.replace(/"/g, "")}"`).join(",");
+    await D.del("items", `id=in.(${encodeURIComponent(part)})`);
+  }
+  return `ok (${ids.length} apagados)`;
+}
+
+// ---------------------------------------------------------------------
+// Entrada da função
+// ---------------------------------------------------------------------
+export async function run(env: Env, now = new Date(), opts: { force?: boolean; pauseMs?: number } = {}): Promise<Report> {
+  const rep: Report = { sites: {}, canais: {}, jogos: "não rodou nesta vez", limpeza: "não rodou nesta vez", avisos: [] };
+  const hourly = opts.force || now.getUTCMinutes() < 10;                       // 1 vez por hora
+  const daily = opts.force || (now.getUTCHours() === 9 && now.getUTCMinutes() < 10); // 1 vez por dia (6h em Brasília)
+  const sources = await db(env).sources();
+  const acc: Acc = { items: [], fresh: new Set() };
+  const t0 = Date.now(); const since = new Date(t0 - 5000).toISOString();
+  await Promise.all([
+    collectSites(env, sources, rep, opts.pauseMs ?? 1200, acc),
+    collectChannels(env, sources, rep, daily, acc),
+    hourly ? collectMatches(env, rep, now).catch((e) => { rep.jogos = "ERRO: " + (e as Error).message; }) : Promise.resolve(),
+  ]);
+  rep.avisos.push(`Coleta em ${Math.round((Date.now() - t0) / 1000)} s`);
+  if (hourly) { await cleanOld(env, now).then((r) => rep.limpeza = r, (e) => rep.limpeza = "ERRO: " + e.message); }
+  // avisos (notificações) do que é novo
+  try {
+    const next = await db(env).select<{ id: number; kickoff_at: string }>("matches",
+      `select=id,kickoff_at&kickoff_at=gte.${now.toISOString()}&status=not.in.(FINISHED,POSTPONED,CANCELLED)&order=kickoff_at&limit=1`);
+    acc.fresh = await freshSince(env, since);
+    await db(env).insertIgnore("alerts", itemAlerts(acc.items, acc.fresh, sources, now, next[0] ?? null));
+    rep.avisos.push("Notificações: " + await sendPending(env, now));
+  } catch (e) { rep.avisos.push("Notificações: ERRO " + (e as Error).message); }
+  return rep;
+}
+
+// deno-lint-ignore no-explicit-any
+const D = (globalThis as any).Deno;
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers": "authorization, x-client-info, apikey, content-type", "access-control-allow-methods": "GET, POST, OPTIONS" };
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body, null, 2), { status, headers: { ...CORS, "content-type": "application/json; charset=utf-8" } });
+
+/** Pedidos que o app pode fazer (sem a senha do coletor): buscar e adicionar fontes, ligar/desligar notificações. */
+export async function publicAction(env: Env, acao: string, req: Request): Promise<Response> {
+  const u = new URL(req.url);
+  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  if (acao === "buscar") {
+    const tipo = (u.searchParams.get("tipo") ?? body.tipo) === "canal" ? "canal" : "site";
+    return json({ resultados: await searchSources(env, tipo, String(u.searchParams.get("q") ?? body.q ?? "")) });
+  }
+  if (acao === "adicionar") return json({ fonte: await addSource(env, body as Found) });
+  if (acao === "inscrever") { await subscribe(env, body); return json({ ok: true }); }
+  if (acao === "desinscrever") {
+    const ep = String(body.endpoint ?? body.expo_token ?? "");
+    if (ep) await db(env).del("push_subs", `id=eq.${stableId(ep)}`);
+    return json({ ok: true });
+  }
+  return json({ erro: "ação desconhecida" }, 404);
+}
+
+if (D?.serve) {
+  D.serve(async (req: Request) => {
+    if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+    const env = D.env.toObject() as Env;
+    const u = new URL(req.url);
+    const acao = u.searchParams.get("acao");
+    try {
+      if (acao) return await publicAction(env, acao, req);
+      // sem a senha configurada, ninguém consegue disparar o coletor (protege a cota do YouTube)
+      if (!env.COLETOR_SECRET || req.headers.get("x-coletor-secret") !== env.COLETOR_SECRET) return json({ erro: "não autorizado" }, 401);
+      if (u.searchParams.get("aovivo") === "1") return json(await runLive(env, new Date()));
+      return json(await run(env, new Date(), { force: u.searchParams.get("tudo") === "1" }));
+    } catch (e) {
+      return json({ erro: (e as Error).message }, 500);
+    }
+  });
+}

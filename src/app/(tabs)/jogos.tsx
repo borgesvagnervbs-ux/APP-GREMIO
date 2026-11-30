@@ -101,7 +101,7 @@ export default function Jogos() {
             {tie.pens ? <Text style={{ color: t.fg, fontSize: 12 }}>Pênaltis: {tie.pens}</Text> : null}
           </View>
         </View>
-        {legs.length ? legs.map((m) => <MatchCard key={m.id} m={m} onPress={FINISHED.includes(m.status) ? () => router.push(`/jogo/${m.id}`) : undefined} />)
+        {legs.length ? legs.map((m) => <MatchCard key={m.id} m={m} onPress={() => router.push(`/jogo/${m.id}`)} />)
           : <Text style={{ color: t.muted, fontSize: 12 }}>Nenhum jogo {where === "casa" ? "em casa" : "fora"} neste confronto.</Text>}
       </View>
     );
@@ -138,7 +138,7 @@ export default function Jogos() {
 
           {cur === "tabela" ? standings() : cur === "fase" ? knockout() : cur === "agenda" ? <>
             <Section title="Próximos jogos" note={scope} />
-            {upcoming.length ? upcoming.map((m, i) => <MatchCard key={m.id} m={m} highlight={i === 0} />) : <Empty>Nenhum jogo marcado com esses filtros.</Empty>}
+            {upcoming.length ? upcoming.map((m, i) => <MatchCard key={m.id} m={m} highlight={i === 0} onPress={() => router.push(`/jogo/${m.id}`)} />) : <Empty>Nenhum jogo marcado com esses filtros.</Empty>}
           </> : <>
             <Section title="Resultados" note={scope} />
             {summary()}

@@ -1,0 +1,15 @@
+{
+  "name": "Tricolor em Dia",
+  "short_name": "Tricolor",
+  "description": "Notícias, vídeos e jogos do Grêmio num só lugar",
+  "lang": "pt-BR",
+  "start_url": "/APP-GREMIO/",
+  "scope": "/APP-GREMIO/",
+  "display": "standalone",
+  "background_color": "#0a1a2c",
+  "theme_color": "#0a1a2c",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

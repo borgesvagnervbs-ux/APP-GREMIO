@@ -5,7 +5,7 @@ import * as WebBrowser from "expo-web-browser";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Image as RNImage, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { ago, cityPt, dateTime, notePt, duration, compLogo, localCrest, sourceIcon, ytId, FINISHED, LIVE_MATCH, until, views, type Item, type Match, type Source, type Standing, type Where } from "../lib/data";
+import { ago, cityPt, dateTime, notePt, duration, compLogo, localCrest, sourceIcon, ytId, FINISHED, isLiveMatch, until, views, type Item, type Match, type Source, type Standing, type Where } from "../lib/data";
 import { BRAND, CREST_URL, SHADES, useTheme, type Theme } from "../lib/theme";
 
 export const DISPLAY = Platform.select({ web: "'Barlow Condensed','Arial Narrow',system-ui,sans-serif", default: undefined });
@@ -23,21 +23,24 @@ export function openItem(item: Item) {
 }
 
 /** Carrega dados, recarrega ao puxar a tela e sozinho a cada 5 minutos. */
-export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], initial: T) {
+export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], initial: T, every = 5 * 60_000) {
   const [data, setData] = useState<T>(initial);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fnRef = useRef(fn); fnRef.current = fn;
-  const load = useCallback(async (pull = false) => {
-    if (pull) setRefreshing(true); else setLoading(true);
+  /** "pull" mostra o indicador de atualização; "silent" atualiza sem mexer na tela (atualização automática). */
+  const load = useCallback(async (how: "first" | "pull" | "silent" = "first") => {
+    if (how === "pull") setRefreshing(true); else if (how === "first") setLoading(true);
     try { setData(await fnRef.current()); setError(null); }
-    catch (e) { setError((e as Error).message); }
+    catch (e) { if (how !== "silent") setError((e as Error).message); }
     finally { setLoading(false); setRefreshing(false); }
   }, []);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { load(); const t = setInterval(() => load(true), 5 * 60_000); return () => clearInterval(t); }, deps);
-  return { data, loading, refreshing, error, reload: () => load(true) };
+  useEffect(() => { load(); }, deps);
+  // atualização automática (a cada 5 min; durante jogo, a tela pede um intervalo menor)
+  useEffect(() => { const t = setInterval(() => load("silent"), every); return () => clearInterval(t); }, [every, load]);
+  return { data, loading, refreshing, error, reload: () => load("pull") };
 }
 
 // ---------- cabeçalho tricolor ----------
@@ -273,10 +276,17 @@ export function venueText(m: Match): string | null {
 
 export function MatchCard({ m, highlight, onPress }: { m: Match; highlight?: boolean; onPress?: () => void }) {
   const t = useTheme();
-  const done = FINISHED.includes(m.status), live = LIVE_MATCH.includes(m.status);
+  const done = FINISHED.includes(m.status), live = isLiveMatch(m);
   const place = venueText(m);
   const body = (
     <>
+      {live ? <View style={[s.row, { justifyContent: "space-between" }]}>
+        <View style={[s.row, { gap: 6, backgroundColor: t.blue, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4 }]}>
+          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: "#fff" }} />
+          <Text style={{ color: "#fff", fontSize: 11, fontWeight: "800", letterSpacing: 0.8 }}>AO VIVO</Text>
+        </View>
+        <Text style={{ color: t.blue, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{m.status === "PAUSED" ? "Intervalo" : m.live?.clock ?? "Em andamento"}</Text>
+      </View> : null}
       <View style={[s.row, { justifyContent: "space-between", gap: 8 }]}>
         <View style={[s.row, { flex: 1, gap: 8 }]}><TeamCrest uri={m.home_logo} team={m.home_team} /><Text numberOfLines={1} style={[s.team, { color: t.fg, flexShrink: 1 }]}>{m.home_team}</Text></View>
         <Text style={[s.score, { color: live ? t.blue : t.fg }]}>{done || live ? `${m.home_goals ?? 0} × ${m.away_goals ?? 0}` : "×"}</Text>
@@ -284,18 +294,19 @@ export function MatchCard({ m, highlight, onPress }: { m: Match; highlight?: boo
       </View>
       {m.note ? <Text style={{ color: t.fg, fontSize: 12, textAlign: "center" }}>{notePt(m.note)}</Text> : null}
       <View style={[s.row, { justifyContent: "space-between", flexWrap: "wrap", gap: 6 }]}>
-        <Text style={{ color: t.muted, fontSize: 12 }}>{live ? "Em andamento · " : highlight ? "Próximo jogo · " : ""}{dateTime(m.kickoff_at)}</Text>
+        <Text style={{ color: t.muted, fontSize: 12 }}>{live ? "Começou " : highlight ? "Próximo jogo · " : ""}{dateTime(m.kickoff_at)}</Text>
         <View style={[s.row, { gap: 5, flexShrink: 1 }]}><CompLogo name={m.competition} size={14} /><Text style={{ color: t.muted, fontSize: 12, flexShrink: 1 }}>{m.competition}{m.round ? ` · ${m.round}` : ""}</Text></View>
       </View>
       <View style={[s.row, { gap: 6, justifyContent: "space-between" }]}>
         <Text numberOfLines={2} style={{ color: t.fg, fontSize: 12, flexShrink: 1 }}>📍 {place ?? "Local a confirmar"}</Text>
-        {onPress ? <Text style={{ color: t.blue, fontSize: 12, fontWeight: "700", flexShrink: 0 }}>Ver resumo ›</Text> : null}
+        {onPress ? <Text style={{ color: t.blue, fontSize: 12, fontWeight: "700", flexShrink: 0 }}>{live ? "Lance a lance ›" : done ? "Ver resumo ›" : "Detalhes ›"}</Text> : null}
       </View>
     </>
   );
-  const style = [s.card, { backgroundColor: t.surface, borderColor: highlight ? t.blue : t.line, padding: 14, gap: 8 }];
+  // durante o jogo o card ganha borda azul grossa (pedido do VAGNER)
+  const style = [s.card, { backgroundColor: t.surface, borderColor: live || highlight ? t.blue : t.line, borderWidth: live ? 3 : 1, padding: 14, gap: 8 }];
   return onPress
-    ? <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`Resumo de ${m.home_team} ${m.home_goals} x ${m.away_goals} ${m.away_team}`}
+    ? <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={`${live ? "Ao vivo" : done ? "Resumo" : "Detalhes"}: ${m.home_team} ${done || live ? `${m.home_goals ?? 0} x ${m.away_goals ?? 0}` : "x"} ${m.away_team}`}
         style={({ pressed }) => [...style, { opacity: pressed ? 0.85 : 1 }]}>{body}</Pressable>
     : <View style={style}>{body}</View>;
 }

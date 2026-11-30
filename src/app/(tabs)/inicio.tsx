@@ -1,8 +1,10 @@
 import { router } from "expo-router";
 import { Pressable, Text, View } from "react-native";
+import { PushSettings } from "../../components/push";
 import { AccountButton, Scroll } from "../../components/screen";
 import { CompLogo, Empty, Header, ItemCard, LiveBanner, Loading, MatchCard, s, Section, StandingsTable, useLoad } from "../../components/ui";
-import { FINISHED, getLives, getMatches, getNews, getStandings, getVideos, latestPerSource, LIVE_MATCH, type Item, type Match, type Standing } from "../../lib/data";
+import { useState } from "react";
+import { getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, latestPerSource, nearKickoff, nextMatch, type Item, type Match, type Standing } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -19,6 +21,8 @@ export default function Inicio() {
   const { name, prefs } = useSession();
   const { byId } = useSources();
   const sites = prefs?.sites ?? [], channels = prefs?.channels ?? [];
+  // perto do jogo e durante ele, a tela se atualiza a cada 30 segundos (placar e card do próximo jogo)
+  const [fast, setFast] = useState(false);
   const { data, loading, refreshing, error, reload } = useLoad<Home>(async () => {
     const errs: string[] = [];
     // A notícia mais recente do Grêmio em cada um dos 5 sites, e o vídeo mais recente em cada um dos 5 canais.
@@ -26,11 +30,12 @@ export default function Inicio() {
       safe(getNews(sites, 400), [], errs), safe(getVideos(channels, 400), [], errs), safe(getLives(channels), [], errs),
       safe(getMatches(), [], errs), safe(getStandings(), [], errs)]);
     if (errs.length === 5) throw new Error(errs[0]);
+    setFast(nearKickoff(nextMatch(matches)));
     return { news: latestPerSource(news), videos: latestPerSource(videos), lives, matches, table };
-  }, [sites.join(), channels.join()], { news: [], videos: [], lives: [], matches: [], table: [] });
+  }, [sites.join(), channels.join()], { news: [], videos: [], lives: [], matches: [], table: [] }, fast ? 30_000 : 5 * 60_000);
 
   const live = data.lives.find((l) => l.live_status === "live") ?? data.lives[0];
-  const next = data.matches.find((m) => LIVE_MATCH.includes(m.status)) ?? data.matches.find((m) => !FINISHED.includes(m.status) && Date.parse(m.kickoff_at) > Date.now() - 3 * 3600_000);
+  const next = nextMatch(data.matches);
   const first = !data.news.length && !data.videos.length;
 
   /** Tabela do campeonato do próximo jogo: no Brasileirão, 2 times acima e 2 abaixo do Grêmio; nos outros, o grupo do Grêmio. */
@@ -63,8 +68,9 @@ export default function Inicio() {
       {loading && first ? <Loading /> : error && first ? <Loading error={error} onRetry={reload} /> :
         <Scroll refreshing={refreshing} onRefresh={reload}>
           {live ? <LiveBanner item={live} src={byId[live.source_id]} onPress={() => router.navigate({ pathname: "/videos", params: { aba: "lives" } })} /> : null}
-          {next ? <><Section title="Próximo jogo" /><MatchCard m={next} highlight /></> : null}
+          {next ? <><Section title={isLiveMatch(next) ? "Jogo ao vivo" : "Próximo jogo"} /><MatchCard m={next} highlight onPress={() => router.push(`/jogo/${next.id}`)} /></> : null}
           {table()}
+          <PushSettings compact />
 
           <Section title="Notícias" note="a mais recente de cada site" />
           {data.news.map((it) => <ItemCard key={it.id} item={it} src={byId[it.source_id]} />)}

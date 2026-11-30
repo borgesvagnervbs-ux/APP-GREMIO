@@ -13,7 +13,8 @@
       "backgroundColor": "#0a1a2c"
     },
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "br.com.tricoloremdia.app"
     },
     "android": {
       "adaptiveIcon": {
@@ -21,7 +22,8 @@
         "backgroundColor": "#0a1a2c"
       },
       "edgeToEdgeEnabled": true,
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "package": "br.com.tricoloremdia.app"
     },
     "web": {
       "favicon": "./assets/favicon.png",
@@ -35,7 +37,14 @@
     },
     "plugins": [
       "expo-router",
-      "expo-web-browser"
+      "expo-web-browser",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/adaptive-icon.png",
+          "color": "#0b6fc2"
+        }
+      ]
     ],
     "scheme": "tricoloremdia",
     "experiments": {
