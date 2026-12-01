@@ -2,7 +2,7 @@
 import { router, useLocalSearchParams } from "expo-router";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { YouTubePlayer } from "../../components/player";
-import { Header, openLink, s, useLoad } from "../../components/ui";
+import { Header, s, useLoad } from "../../components/ui";
 import { ago, getItem, views, type Item } from "../../lib/data";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -27,9 +27,6 @@ export default function Video() {
           <Text style={{ color: t.fg, fontWeight: "700", fontSize: 17, lineHeight: 22 }}>{item.title}</Text>
           <Text style={{ color: t.muted, fontSize: 13 }}>{[src?.name, ago(item.published_at), item.views ? views(item.views) : null].filter(Boolean).join(" · ")}</Text>
         </View> : null}
-        <Pressable onPress={() => openLink(`https://www.youtube.com/watch?v=${id}`)} style={{ paddingVertical: 8 }}>
-          <Text style={{ color: t.muted, fontSize: 12 }}>O vídeo não carregou, ou quer continuar ouvindo com a tela desligada? Abra no app do YouTube (o áudio em segundo plano é um recurso do YouTube Premium). <Text style={{ color: t.blue, fontWeight: "600" }}>Abrir no YouTube</Text></Text>
-        </Pressable>
       </ScrollView>
     </View>
   );
