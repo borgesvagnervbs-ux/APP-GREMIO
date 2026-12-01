@@ -28,7 +28,7 @@ export default function Video() {
           <Text style={{ color: t.muted, fontSize: 13 }}>{[src?.name, ago(item.published_at), item.views ? views(item.views) : null].filter(Boolean).join(" · ")}</Text>
         </View> : null}
         <Pressable onPress={() => openLink(`https://www.youtube.com/watch?v=${id}`)} style={{ paddingVertical: 8 }}>
-          <Text style={{ color: t.muted, fontSize: 12 }}>O vídeo não carregou? Alguns canais só deixam assistir no YouTube. <Text style={{ color: t.blue, fontWeight: "600" }}>Abrir no YouTube</Text></Text>
+          <Text style={{ color: t.muted, fontSize: 12 }}>O vídeo não carregou, ou quer continuar ouvindo com a tela desligada? Abra no app do YouTube (o áudio em segundo plano é um recurso do YouTube Premium). <Text style={{ color: t.blue, fontWeight: "600" }}>Abrir no YouTube</Text></Text>
         </Pressable>
       </ScrollView>
     </View>

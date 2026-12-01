@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { HeaderActions, Scroll } from "../../components/screen";
 import { CompLogo, Empty, Header, ItemCard, LiveBanner, Loading, MatchCard, s, Section, StandingsTable, useLoad } from "../../components/ui";
 import { useState } from "react";
-import { getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, latestPerSource, nearKickoff, nextMatch, type Item, type Match, type Standing } from "../../lib/data";
+import { getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, within24h, latestPerSource, nearKickoff, nextMatch, type Item, type Match, type Standing } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -24,13 +24,14 @@ export default function Inicio() {
   const [fast, setFast] = useState(false);
   const { data, loading, refreshing, error, reload } = useLoad<Home>(async () => {
     const errs: string[] = [];
-    // A notícia mais recente do Grêmio em cada um dos 5 sites, e o vídeo mais recente em cada um dos 5 canais.
+    // A notícia mais recente do Grêmio em cada um dos 5 sites, e o vídeo mais recente em cada um dos 5 canais
+    // (vídeo só vale como sugestão por 24 horas; depois disso sai do Início, mesmo sendo o mais recente do canal).
     const [news, videos, lives, matches, table] = await Promise.all([
       safe(getNews(sites, 400), [], errs), safe(getVideos(channels, 400), [], errs), safe(getLives(channels), [], errs),
       safe(getMatches(), [], errs), safe(getStandings(), [], errs)]);
     if (errs.length === 5) throw new Error(errs[0]);
     setFast(nearKickoff(nextMatch(matches)));
-    return { news: latestPerSource(news), videos: latestPerSource(videos), lives, matches, table };
+    return { news: latestPerSource(news), videos: latestPerSource(videos.filter((v) => within24h(v))), lives, matches, table };
   }, [sites.join(), channels.join()], { news: [], videos: [], lives: [], matches: [], table: [] }, fast ? 30_000 : 5 * 60_000);
 
   const live = data.lives.find((l) => l.live_status === "live") ?? data.lives[0];
@@ -77,9 +78,9 @@ export default function Inicio() {
             <Text style={{ color: t.blue, fontWeight: "600" }}>Ver todas as notícias</Text>
           </Pressable>
 
-          <Section title="Vídeos" note="o mais recente de cada canal" />
+          <Section title="Vídeos" note="das últimas 24 horas" />
           {data.videos.map((it) => <ItemCard key={it.id} item={it} src={byId[it.source_id]} />)}
-          {!data.videos.length ? <Empty>Seus canais ainda não postaram vídeos do Grêmio.</Empty> : null}
+          {!data.videos.length ? <Empty>Nenhum vídeo novo do Grêmio nos seus canais nas últimas 24 horas.</Empty> : null}
           <Pressable onPress={() => router.navigate("/videos")} style={{ paddingVertical: 10, alignItems: "center" }}>
             <Text style={{ color: t.blue, fontWeight: "600" }}>Ver todos os vídeos</Text>
           </Pressable>

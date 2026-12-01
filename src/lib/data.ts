@@ -75,6 +75,9 @@ export function latestPerSource(list: Item[]): Item[] {
   return list.filter((i) => (seen.has(i.source_id) ? false : (seen.add(i.source_id), true)));
 }
 
+/** Publicado nas últimas 24 horas (sugestões de vídeo do Início só mostram vídeos recentes). */
+export const within24h = (i: Item, now = Date.now()) => now - Date.parse(i.published_at) <= 24 * 3600_000;
+
 /** Vídeos do Grêmio vindos só dos canais escolhidos. */
 export async function getVideos(channels: string[], limit = 40): Promise<Item[]> {
   if (!channels.length) return [];
