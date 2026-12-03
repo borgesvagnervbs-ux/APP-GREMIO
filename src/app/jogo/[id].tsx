@@ -142,14 +142,6 @@ function CardIcon({ red }: { red?: boolean }) {
     style={{ width: 11, height: 15, borderRadius: 2, backgroundColor: red ? RED : YELLOW, borderWidth: 1, borderColor: "rgba(0,0,0,0.15)", transform: [{ rotate: "8deg" }] }} />;
 }
 
-/** Setas da substituição: verde para cima (entrou) e vermelha para baixo (saiu). */
-function SubIcon() {
-  return <View style={{ alignItems: "center" }} accessibilityLabel="Substituição">
-    <Text style={{ color: GREEN, fontSize: 12, lineHeight: 13 }}>▲</Text>
-    <Text style={{ color: RED, fontSize: 12, lineHeight: 13 }}>▼</Text>
-  </View>;
-}
-
 function EventRow({ e, team }: { e: MatchEvent; team: string }) {
   const t = useTheme();
   // Grêmio em azul; adversário em preto (ou branco no tema escuro)
@@ -174,13 +166,12 @@ function EventRow({ e, team }: { e: MatchEvent; team: string }) {
       </View>
     </View>);
   if (e.type === "sub") return (
-    <View style={[s.row, { gap: 10, paddingVertical: 7, alignItems: "center" }]}>
+    <View style={[s.row, { gap: 10, paddingVertical: 7, alignItems: "flex-start" }]}>
       {time(t.blue)}
-      {slot(<SubIcon />)}
-      <View style={{ flex: 1 }}>
-        <Text style={{ color: t.fg, fontWeight: "600" }}><Text style={{ color: GREEN }}>▲ </Text>Entrou {e.player}</Text>
-        <Text style={{ color: t.fg }}><Text style={{ color: RED }}>▼ </Text>Saiu {e.other ?? "?"}</Text>
-        <Text style={{ color: t.muted, fontSize: 12 }}>{team}</Text>
+      <View style={{ flex: 1, gap: 2 }}>
+        <View style={[s.row, { gap: 10 }]}>{slot(<Text style={{ color: GREEN, fontSize: 13 }}>▲</Text>)}<Text style={{ flex: 1, color: t.fg, fontWeight: "600" }}>Entrou {e.player}</Text></View>
+        <View style={[s.row, { gap: 10 }]}>{slot(<Text style={{ color: RED, fontSize: 13 }}>▼</Text>)}<Text style={{ flex: 1, color: t.fg }}>Saiu {e.other ?? "?"}</Text></View>
+        <Text style={{ color: t.muted, fontSize: 12, marginLeft: 32 }}>{team}</Text>
       </View>
     </View>);
   const icon = ({ gol: "⚽", penalti: "⚽", contra: "⚽", penalti_perdido: "✕" } as Record<string, string>)[e.type] ?? "";
