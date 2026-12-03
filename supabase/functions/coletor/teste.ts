@@ -1,7 +1,7 @@
 // Teste do coletor sem internet: simula Google Notícias, YouTube, football-data e o banco.
 // Rodar: node --experimental-strip-types teste.ts
 import assert from "node:assert/strict";
-import { parseFeed, cleanGoogleTitle, newsItemsFromFeed, videoEntriesForChannel, isoDuration, run, stableId, espnMatchRow, summaryToDetails, roundPt, espnStandingRows, oldItemIds } from "./index.ts";
+import { liveCheck, parseFeed, cleanGoogleTitle, newsItemsFromFeed, videoEntriesForChannel, isoDuration, run, stableId, espnMatchRow, summaryToDetails, roundPt, espnStandingRows, oldItemIds } from "./index.ts";
 
 const GOOGLE = `<?xml version="1.0"?><rss version="2.0"><channel><title>"Grêmio site:ge.globo.com" - Google Notícias</title>
 <item><title>Grêmio confirma escalação para o clássico - ge</title><link>https://news.google.com/rss/articles/ABC?oc=5</link>
@@ -266,4 +266,12 @@ console.log("\nOK: todos os testes do coletor passaram.");
   ]);
   assert.ok(!("k" in d.events[1]), "a chave de ordem não vai para o banco");
   console.log("ok lances da narração");
+}
+
+{ // lives: saiu do ar some do app; acabou vira vídeo; continua no ar atualiza
+  assert.equal(liveCheck(undefined), "apagar");
+  assert.deepEqual(liveCheck({ id: "x", snippet: { liveBroadcastContent: "none" } }), { kind: "video", live_status: "none" });
+  assert.deepEqual(liveCheck({ id: "x", snippet: { liveBroadcastContent: "live" }, liveStreamingDetails: { actualStartTime: "2026-12-03T00:00:00Z" } }),
+    { live_status: "live", live_starts_at: "2026-12-03T00:00:00Z" });
+  console.log("ok conferência das lives");
 }
