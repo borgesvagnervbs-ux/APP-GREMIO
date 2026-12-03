@@ -451,7 +451,9 @@ export function espnMatchRow(ev: EspnEvent, competition: string) {
 
 // ----- resumo do jogo -----
 export type MatchEvent = { min: string; side: "home" | "away" | null;
-  type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType; player: string; other?: string | null };
+  type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType | PlayType; player: string; other?: string | null };
+/** Lances do jogo (vindos da narração da ESPN): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos e paradas por lesão. */
+export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada";
 /** Marcos do jogo (sem jogador): início, intervalo, 2º tempo, fim do tempo normal, prorrogação e pênaltis. */
 export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
 /** Situação do jogo ao vivo, gravada pelo modo "ao vivo" (a cada minuto durante o jogo). */
@@ -469,7 +471,8 @@ export const STAT_KEYS = ["possessionPct", "totalShots", "shotsOnTarget", "wonCo
 type EspnSummary = {
   header?: { competitions?: { competitors?: { homeAway: string; score?: string; team?: { id?: string; displayName?: string } }[];
     status?: { displayClock?: string; period?: number; type?: { state?: string; name?: string; completed?: boolean; detail?: string; shortDetail?: string } } }[] };
-  keyEvents?: { type?: { text?: string; type?: string }; clock?: { displayValue?: string }; team?: { id?: string; displayName?: string }; participants?: { athlete?: { displayName?: string } }[] }[];
+  keyEvents?: { type?: { text?: string; type?: string }; clock?: { value?: number; displayValue?: string }; period?: { number?: number }; team?: { id?: string; displayName?: string } | null; participants?: { athlete?: { displayName?: string } }[] | null }[];
+  commentary?: EspnComment[];
   rosters?: { homeAway?: string; team?: { id?: string; displayName?: string }; formation?: string;
     roster?: { jersey?: string; starter?: boolean; subbedIn?: boolean; subbedOut?: boolean; athlete?: { displayName?: string }; position?: { abbreviation?: string; name?: string } }[] }[];
   gameInfo?: { attendance?: number };
@@ -505,20 +508,118 @@ function eventType(text: string): MatchEvent["type"] | null {
   if (t.includes("substitution")) return "sub";
   return null;
 }
+type EspnComment = { text?: string; sequence?: number; time?: { value?: number; displayValue?: string };
+  play?: { type?: { type?: string; text?: string }; team?: { id?: string; displayName?: string } | null; period?: { number?: number };
+    clock?: { value?: number; displayValue?: string }; participants?: { athlete?: { displayName?: string } }[] | null } | null };
+
+const SHOT_FROM: [RegExp, string][] = [
+  [/six yard box/, "da pequena área"], [/very close range/, "de muito perto"], [/outside the box/, "de fora da área"],
+  [/centre of the box/, "do meio da área"], [/left side of the box/, "pela esquerda da área"], [/right side of the box/, "pela direita da área"],
+  [/more than (35|40) yards|long range/, "de muito longe"], [/difficult angle/, "de ângulo difícil"], [/direct free kick/, "em cobrança de falta"],
+];
+/** Descreve um chute em português a partir do texto da ESPN (ex.: "chute de esquerda de fora da área"). */
+export function shotPt(text: string): string {
+  const t = text.toLowerCase();
+  const how = /header/.test(t) ? "cabeceio" : /right footed/.test(t) ? "chute de direita" : /left footed/.test(t) ? "chute de esquerda" : "chute";
+  const from = SHOT_FROM.find(([re]) => re.test(t))?.[1];
+  return from ? `${how} ${from}` : how;
+}
+function outcomePt(type: string, text: string): string | null {
+  const t = text.toLowerCase();
+  if (type === "shot-on-target") { const k = text.match(/saved .*? by (.+?) \(/); return k ? `defesa de ${k[1]}` : "o goleiro defende"; }
+  if (type === "shot-blocked") return "bloqueado pela defesa";
+  if (type === "shot-hit-woodwork") return /crossbar|the bar/.test(t) ? "no travessão" : /left post/.test(t) ? "na trave esquerda" : /right post/.test(t) ? "na trave direita" : "na trave";
+  if (/close, but misses|just a bit/.test(t)) return "raspando a trave";
+  if (/too high|over the bar|high and wide/.test(t)) return "por cima do gol";
+  if (/misses to the left|wide to the left/.test(t)) return "para fora, pela esquerda";
+  if (/misses to the right|wide to the right/.test(t)) return "para fora, pela direita";
+  return "para fora";
+}
+function contextPt(text: string): string | null {
+  const t = text.toLowerCase();
+  return /following a corner/.test(t) ? "após escanteio" : /fast break/.test(t) ? "em contra-ataque" : /set piece/.test(t) ? "em bola parada" : null;
+}
+/** Lances da narração da ESPN (os que não são gol, cartão nem substituição, que já vêm dos "keyEvents"). */
+export function playsFromCommentary(list: EspnComment[], sideOf: (team?: { id?: string; displayName?: string } | null) => "home" | "away" | null): (MatchEvent & { k: number })[] {
+  const out: (MatchEvent & { k: number })[] = [];
+  for (const c of list) {
+    const p = c.play, type = p?.type?.type ?? "", text = c.text ?? "";
+    if (!p || !text) continue;
+    const side = sideOf(p.team);
+    if (!side) continue;
+    const min = p.clock?.displayValue ?? c.time?.displayValue ?? "";
+    const k = orderKey(p.period?.number, c.time?.value ?? p.clock?.value, min, c.sequence);
+    const named = text.match(/^(?:[A-Z][a-z]+ [a-z]+\. )?(.+?) \(([^)]+)\)/);
+    const player = named?.[1] ?? p.participants?.[0]?.athlete?.displayName ?? "";
+    if (type.startsWith("shot-")) {
+      const assist = text.match(/Assisted by (.+?)(?: with (a cross|a through ball|a headed pass))?(?: following [^.]*)?\.\s*$/);
+      const cross = assist?.[2] === "a cross";
+      const parts = [shotPt(text), outcomePt(type, text), contextPt(text)];
+      if (assist && !cross) parts.push(`passe de ${assist[1]}`);
+      const t: PlayType = type === "shot-hit-woodwork" ? "trave" : cross ? "cruzamento"
+        : type === "shot-on-target" ? "chute_gol" : type === "shot-blocked" ? "chute_bloqueado" : "chute_fora";
+      if (t === "trave" && cross) parts.push(`cruzamento de ${assist![1]}`);
+      out.push({ min, side, type: t, player, other: (t === "cruzamento" ? `${assist![1]} cruza para ${player} · ` : "") + parts.filter(Boolean).join(" · "), k });
+    } else if (type === "corner-awarded") {
+      const by = text.match(/Conceded by (.+?)\.\s*$/)?.[1];
+      out.push({ min, side, type: "escanteio", player: "", other: by ? `cedido por ${by}` : null, k });
+    } else if (type === "offside") {
+      out.push({ min, side, type: "impedimento", player: text.match(/\. (.+?) is caught offside/)?.[1] ?? player, other: null, k });
+    } else if (type === "start-delay" && /injury/i.test(text)) {
+      const who = text.match(/injury (.+?) \(/)?.[1];
+      out.push({ min, side, type: "parada", player: who ?? "", other: "atendimento médico", k });
+    }
+  }
+  return out;
+}
+/** Ordem cronológica: tempo do jogo, segundos (os acréscimos contam pelo minuto mostrado) e ordem da narração. */
+export function orderKey(period: number | undefined, secs: number | undefined, display: string, seq?: number): number {
+  const m = display.match(/(\d+)'(?:\+(\d+)')?/);
+  let t = secs ?? 0;
+  if (m) { const shown = (Number(m[1]) + Number(m[2] ?? 0) - 1) * 60; if (shown > t) t = shown; }
+  const per = period ?? (m && Number(m[1]) > 45 && !m[2] ? 2 : 1);
+  return per * 1e7 + t * 1e3 + (seq ?? 500) % 1000;
+}
+
 export function summaryToDetails(s: EspnSummary): MatchDetails {
   const comps = s.header?.competitions?.[0]?.competitors ?? [];
-  const sideOf = (team?: { id?: string; displayName?: string }): "home" | "away" | null => {
+  const sideOf = (team?: { id?: string; displayName?: string } | null): "home" | "away" | null => {
     const c = comps.find((x) => (team?.id && x.team?.id === team.id) || (team?.displayName && x.team?.displayName === team.displayName));
     return c ? (c.homeAway === "home" ? "home" : "away") : null;
   };
   const events: MatchEvent[] = [];
+  // gols, cartões e substituições pegam o segundo exato na narração (acréscimos vêm todos como 45:00 nos keyEvents)
+  const precise = new Map<string, { secs?: number; seq?: number }>();
+  for (const c of s.commentary ?? []) {
+    const p = c.play; if (!p?.type?.type) continue;
+    const key = `${p.type.type}|${p.clock?.displayValue ?? ""}|${p.participants?.[0]?.athlete?.displayName ?? ""}`;
+    if (!precise.has(key)) precise.set(key, { secs: c.time?.value, seq: c.sequence });
+  }
+  const keys: number[] = [];
   for (const e of s.keyEvents ?? []) {
     const period = periodType(e.type?.type, e.type?.text);
-    if (period) { if (!events.some((x) => x.type === period)) events.push({ min: e.clock?.displayValue ?? "", side: null, type: period, player: "" }); continue; }
+    const min = e.clock?.displayValue ?? "";
+    const pc = precise.get(`${e.type?.type ?? ""}|${min}|${e.participants?.[0]?.athlete?.displayName ?? ""}`);
+    if (period) {
+      if (events.some((x) => x.type === period)) continue;
+      // início de cada tempo vem antes de tudo daquele tempo; intervalo e fim, depois
+      const per = e.period?.number;
+      const k = period === "inicio" || period === "segundo_tempo" || period === "prorrogacao" ? (per ?? (period === "inicio" ? 1 : 2)) * 1e7
+        : period === "penaltis" ? 9e7 : (per ?? 1) * 1e7 + 9.9e6;
+      events.push({ min, side: null, type: period, player: "" }); keys.push(k); continue;
+    }
     const type = eventType(e.type?.text ?? ""); const side = sideOf(e.team);
     const names = (e.participants ?? []).map((p) => p.athlete?.displayName ?? "").filter(Boolean);
     if (!type || !side || !names.length) continue;
-    events.push({ min: e.clock?.displayValue ?? "", side, type, player: names[0], other: names[1] ?? null });
+    events.push({ min, side, type, player: names[0], other: names[1] ?? null });
+    keys.push(orderKey(e.period?.number, pc?.secs ?? e.clock?.value, min, pc?.seq));
+  }
+  const plays = playsFromCommentary(s.commentary ?? [], sideOf);
+  if (plays.length) {
+    // junta os lances com os eventos principais, em ordem de tempo
+    const all = [...events.map((e, i) => ({ e, k: keys[i], i })), ...plays.map(({ k, ...e }, j) => ({ e: e as MatchEvent, k, i: 1000 + j }))];
+    all.sort((a, b) => a.k - b.k || a.i - b.i);
+    events.splice(0, events.length, ...all.map((x) => x.e));
   }
   const lineup = (want: "home" | "away"): Lineup | null => {
     const r = (s.rosters ?? []).find((x) => (x.homeAway ? x.homeAway === want : sideOf(x.team) === want));
