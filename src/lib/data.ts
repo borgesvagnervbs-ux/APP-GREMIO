@@ -36,6 +36,20 @@ export type Standing = {
   /** Tabela ao vivo do Brasileirão: posição na tabela oficial, se está jogando agora e o placar parcial. */
   prev_position?: number | null; live?: boolean; playing?: string | null;
 };
+/**
+ * Vagas do Brasileirão (temporada 2026 → Libertadores e Sul-Americana 2027). Mudam a cada ano conforme os campeões
+ * das copas: 1º ao 5º fase de grupos da Libertadores, 6º e 7º fase prévia, 8º ao 13º Sul-Americana, 4 últimos caem.
+ * O Grêmio tem vaga direta na Libertadores por ser finalista da Copa do Brasil 2026 (vale qualquer que seja a posição).
+ */
+export const BR_ZONES = { lib: 5, pre: 7, sula: 13, down: 4, libExtra: [/gr[eê]mio/i] };
+export type Zone = "lib" | "pre" | "sula" | "down" | null;
+export function brZone(r: { position: number; team: string }, total = 20): Zone {
+  if (r.position <= BR_ZONES.lib || BR_ZONES.libExtra.some((re) => re.test(r.team))) return "lib";
+  if (r.position <= BR_ZONES.pre) return "pre";
+  if (r.position <= BR_ZONES.sula) return "sula";
+  if (r.position > total - BR_ZONES.down) return "down";
+  return null;
+}
 /** Comentário automático na timeline: como fica o Grêmio na tabela depois de um gol. */
 export type MatchNote = { key: string; min: string | null; goal: number | null; text: string };
 export type Prefs = { sites: string[]; channels: string[] };

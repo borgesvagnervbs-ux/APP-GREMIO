@@ -19,8 +19,8 @@ create table if not exists public.br_round (
   updated_at  timestamptz not null default now()
 );
 alter table public.br_round enable row level security;
-drop policy if exists "ler jogos do dia" on public.br_round;
-create policy "ler jogos do dia" on public.br_round for select to anon, authenticated using (true);
+do $$ begin if not exists (select 1 from pg_policies where tablename = 'br_round' and policyname = 'ler jogos do dia') then
+  create policy "ler jogos do dia" on public.br_round for select to anon, authenticated using (true); end if; end $$;
 
 -- tabela ao vivo: a oficial + os placares que ela ainda não contou
 create table if not exists public.standings_live (like public.standings including defaults);
@@ -34,8 +34,8 @@ alter table public.standings_live add column if not exists live boolean not null
 alter table public.standings_live add column if not exists playing text;        -- ex.: "1 x 0 Mirassol · 67'"
 alter table public.standings_live add column if not exists espn_name text;
 alter table public.standings_live enable row level security;
-drop policy if exists "ler tabela ao vivo" on public.standings_live;
-create policy "ler tabela ao vivo" on public.standings_live for select to anon, authenticated using (true);
+do $$ begin if not exists (select 1 from pg_policies where tablename = 'standings_live' and policyname = 'ler tabela ao vivo') then
+  create policy "ler tabela ao vivo" on public.standings_live for select to anon, authenticated using (true); end if; end $$;
 
 -- comentários automáticos na timeline do jogo (impacto na tabela)
 create table if not exists public.match_notes (
@@ -50,5 +50,5 @@ create table if not exists public.match_notes (
 );
 create index if not exists match_notes_match on public.match_notes (match_id, created_at);
 alter table public.match_notes enable row level security;
-drop policy if exists "ler comentarios" on public.match_notes;
-create policy "ler comentarios" on public.match_notes for select to anon, authenticated using (true);
+do $$ begin if not exists (select 1 from pg_policies where tablename = 'match_notes' and policyname = 'ler comentarios') then
+  create policy "ler comentarios" on public.match_notes for select to anon, authenticated using (true); end if; end $$;
