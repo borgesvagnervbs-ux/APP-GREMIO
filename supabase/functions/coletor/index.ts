@@ -197,6 +197,15 @@ export function videoItem(src: Source, e: FeedEntry, yt: YtVideo | undefined): I
   };
 }
 
+/** O que fazer com uma live já gravada, conforme a resposta do YouTube agora:
+ *  "apagar" (saiu do ar, ficou privada ou foi apagada), "virou_video" (a live acabou) ou os dados novos. */
+export function liveCheck(yt: YtVideo | undefined): "apagar" | Record<string, unknown> {
+  if (!yt) return "apagar";
+  const lbc = yt.snippet?.liveBroadcastContent;
+  if (lbc === "live" || lbc === "upcoming") return { live_status: lbc, live_starts_at: yt.liveStreamingDetails?.actualStartTime ?? yt.liveStreamingDetails?.scheduledStartTime ?? null };
+  return { kind: "video", live_status: "none" };
+}
+
 // ---------------------------------------------------------------------
 // Acesso à internet e ao banco
 // ---------------------------------------------------------------------
@@ -921,6 +930,8 @@ export async function runLive(env: Env, now = new Date()): Promise<Record<string
   const rep: Record<string, unknown> = { jogos: todo.map((m) => m.id) };
   if (!todo.length) return { ...rep, avisos: await sendPending(env, now) };
   const leagueOf = Object.fromEntries(ESPN_LEAGUES.map((l) => [l.name, l.slug]));
+  // durante o jogo, confere 1 vez por minuto se as narrações (lives) continuam no ar
+  if (now.getUTCSeconds() < 10) rep.lives = await refreshLives(env, now).catch((e) => "ERRO " + (e as Error).message);
   const alerts: Alert[] = [];
   for (const m of todo) {
     try {
@@ -1227,6 +1238,30 @@ async function cleanOld(env: Env, now: Date): Promise<string> {
 // ---------------------------------------------------------------------
 // Entrada da função
 // ---------------------------------------------------------------------
+/** Confere no YouTube as lives marcadas como "ao vivo" ou "agendada" (1 unidade de cota a cada 50).
+ *  Live que acabou vira vídeo; live que saiu do ar (apagada, privada) sai do app. */
+export async function refreshLives(env: Env, now = new Date()): Promise<string> {
+  if (!env.YOUTUBE_API_KEY) return "sem chave do YouTube";
+  const D = db(env);
+  const rows = await D.select<{ id: string; yt_video_id: string | null; live_status: string; live_starts_at: string | null }>("items",
+    "select=id,yt_video_id,live_status,live_starts_at&kind=eq.live&live_status=in.(live,upcoming)&order=live_starts_at.desc.nullslast&limit=150");
+  const list = rows.filter((r) => r.yt_video_id);
+  let gone = 0, ended = 0;
+  for (let i = 0; i < list.length; i += 50) {
+    const part = list.slice(i, i + 50);
+    const r = await getJson<{ items?: YtVideo[] }>(`${YT}/videos?part=snippet,liveStreamingDetails&id=${part.map((x) => x.yt_video_id).join(",")}&key=${env.YOUTUBE_API_KEY}`);
+    const got = new Map((r.items ?? []).map((v) => [v.id, v]));
+    for (const row of part) {
+      const c = liveCheck(got.get(row.yt_video_id!));
+      if (c === "apagar") { gone++; await D.del("items", `id=eq.${encodeURIComponent(row.id)}`); continue; }
+      if (c.live_status === row.live_status && c.live_starts_at === row.live_starts_at) continue;
+      if (c.kind === "video") ended++;
+      await D.patch("items", `id=eq.${encodeURIComponent(row.id)}`, { ...c, updated_at: now.toISOString() });
+    }
+  }
+  return `${list.length} lives conferidas, ${ended} acabaram, ${gone} saíram do ar`;
+}
+
 export async function run(env: Env, now = new Date(), opts: { force?: boolean; pauseMs?: number } = {}): Promise<Report> {
   const rep: Report = { sites: {}, canais: {}, jogos: "não rodou nesta vez", limpeza: "não rodou nesta vez", avisos: [] };
   const hourly = opts.force || now.getUTCMinutes() < 10;                       // 1 vez por hora
@@ -1240,6 +1275,7 @@ export async function run(env: Env, now = new Date(), opts: { force?: boolean; p
     hourly ? collectMatches(env, rep, now).catch((e) => { rep.jogos = "ERRO: " + (e as Error).message; }) : Promise.resolve(),
   ]);
   rep.avisos.push(`Coleta em ${Math.round((Date.now() - t0) / 1000)} s`);
+  rep.avisos.push("Lives: " + await refreshLives(env, now).catch((e) => "ERRO " + (e as Error).message));
   if (hourly) { await cleanOld(env, now).then((r) => rep.limpeza = r, (e) => rep.limpeza = "ERRO: " + e.message); }
   // avisos (notificações) do que é novo
   try {

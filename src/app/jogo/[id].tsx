@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { Image, Pressable, ScrollView, Text, View } from "react-native";
 import { YouTubePlayer } from "../../components/player";
 import { Empty, Header, Loading, MatchCard, s, Section, useLoad } from "../../components/ui";
-import { cityPt, FINISHED, getLives, getMatch, isLiveMatch, nearKickoff, sourceIcon, ytId, type Item, type Lineup, type Match, type MatchEvent, type Player, type TeamStats } from "../../lib/data";
+import { cityPt, FINISHED, narratesMatch, getLives, getMatch, isLiveMatch, nearKickoff, sourceIcon, ytId, type Item, type Lineup, type Match, type MatchEvent, type Player, type TeamStats } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -39,7 +39,8 @@ export default function Jogo() {
     // as narrações (lives dos canais) mudam devagar: busca de novo a cada 30 s, não a cada 10 s
     const fresh = Date.now() - livesRef.current.at > 25_000;
     const [m, lives] = await Promise.all([getMatch(Number(id)), fresh ? getLives(channels).catch(() => [] as Item[]) : Promise.resolve(null)]);
-    if (lives) livesRef.current = { at: Date.now(), list: lives.filter((l) => l.live_status === "live") };
+    // só lives no ar que estão narrando este jogo do Grêmio
+    if (lives) livesRef.current = { at: Date.now(), list: m ? lives.filter((l) => narratesMatch(l, m)) : [] };
     if (m) m.live = m.details?.live ?? null;
     setEvery(m && isLiveMatch(m) ? LIVE_EVERY : nearKickoff(m) ? 30_000 : 5 * 60_000);
     return { m, lives: livesRef.current.list };
@@ -97,12 +98,13 @@ export default function Jogo() {
       <ScrollView contentContainerStyle={[s.wrap, { gap: 10, paddingVertical: 14, paddingBottom: 40 }]}>
         <MatchCard m={m} />
 
+        {narration}
+
         {live || done ? <StatsCard m={m} /> : null}
 
         {live ? <>
           <Section title="Lance a lance" note="atualiza sozinho a cada 10 s" />
           {card(ev.length ? [...ev].reverse().map((e, i) => <EventRow key={i} e={e} team={team(e.side)} />) : <Text style={{ color: t.muted }}>Os lances aparecem aqui assim que acontecem.</Text>)}
-          {narration}
         </> : null}
 
         {!live ? card(<>
@@ -112,7 +114,6 @@ export default function Jogo() {
         </>) : null}
 
         {!live && !done ? <>
-          {narration}
           {!hasLineups ? <Empty>As escalações aparecem aqui cerca de 1 hora antes do jogo.</Empty> : null}
         </> : null}
 
