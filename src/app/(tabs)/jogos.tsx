@@ -72,6 +72,7 @@ export default function Jogos() {
         <View style={{ flex: 1 }}>
           <Text style={[s.h3, { color: "#fff" }]}>Grêmio{me.grp ? ` · ${me.grp}` : ""}</Text>
           <Text style={{ color: t.headMuted, fontSize: 13 }}>{me.points} pontos em {me.played} jogos · {me.won}V {me.draw}E {me.lost}D</Text>
+          {me.live && me.playing ? <Text style={{ color: "#fff", fontSize: 13, fontWeight: "700", marginTop: 2 }}>● Ao vivo: {me.playing}</Text> : null}
         </View>
       </View> : null}
       {where !== "todos" ? summary() : null}

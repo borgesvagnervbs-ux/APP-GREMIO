@@ -7,8 +7,9 @@
 //   2. Canais -> lê os vídeos novos de cada canal pelo feed do YouTube, e pela API do
 //               YouTube descobre quais são lives agendadas/ao vivo, horário, views e duração.
 //               1 vez por dia atualiza os inscritos e reordena o ranking dos canais.
-//   3. Jogos  -> 1 vez por hora: jogos da temporada e resumo de cada jogo (ESPN) e tabela do
-//               Brasileirão, rodada e árbitro (football-data.org).
+//   3. Jogos  -> 1 vez por hora: jogos da temporada e resumo de cada jogo (ESPN), rodada e árbitro
+//               (football-data.org). A cada execução: tabela oficial do Brasileirão (football-data) e
+//               tabela AO VIVO (oficial + placares dos jogos do dia na ESPN), ver seção 5b.
 //   4. Limpeza-> 1 vez por hora apaga o que tem mais de 30 dias (guardando as 20 mais recentes de cada fonte).
 //
 // Segredos necessários (Supabase > Edge Functions > Secrets):
@@ -776,17 +777,22 @@ async function collectMatches(env: Env, rep: Report, now: Date) {
   if (todo.length) rep.jogos += `, ${ok} resumos`;
 
   await collectOtherStandings(env, rep, now);
+}
 
-  // 3d. tabela de classificação do Brasileirão (football-data)
-  if (!env.FOOTBALL_DATA_KEY) return;
-  try {
-    const st = await getJson<{ standings: { type: string; table: FdRow[] }[] }>("https://api.football-data.org/v4/competitions/BSA/standings", { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
-    const total = st.standings.find((s) => s.type === "TOTAL")?.table ?? [];
-    const srows = total.map(standingRow);
-    applyMirror(srows, ["crest"], await mirrorCrests(env, rep, srows.map((r) => r.crest)));
-    await db(env).upsert("standings", srows, "position");
-    rep.jogos += `, tabela com ${total.length} times`;
-  } catch (e) { rep.jogos += ", ERRO na tabela: " + (e as Error).message; }
+/** 3d. Tabela oficial do Brasileirão (football-data), a cada execução (10 min), e logo depois a tabela ao vivo. */
+async function collectStandings(env: Env, rep: Report, now: Date) {
+  if (env.FOOTBALL_DATA_KEY) {
+    try {
+      const st = await getJson<{ standings: { type: string; table: FdRow[] }[] }>("https://api.football-data.org/v4/competitions/BSA/standings", { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
+      const total = st.standings.find((s) => s.type === "TOTAL")?.table ?? [];
+      const srows = total.map(standingRow);
+      applyMirror(srows, ["crest"], await mirrorCrests(env, rep, srows.map((r) => r.crest)));
+      await db(env).upsert("standings", srows, "position");
+      rep.avisos.push(`Tabela oficial: ${total.length} times`);
+    } catch (e) { rep.avisos.push("Tabela oficial: ERRO " + (e as Error).message); }
+  }
+  try { rep.avisos.push("Tabela ao vivo: " + (await updateLiveTable(env, now)).info); }
+  catch (e) { rep.avisos.push("Tabela ao vivo: ERRO " + (e as Error).message); }
 }
 
 // 3e. classificação dos outros campeonatos com grupos/tabela (ESPN): Gauchão, Libertadores, Sul-Americana
@@ -928,6 +934,13 @@ export async function runLive(env: Env, now = new Date()): Promise<Record<string
     `select=id,competition,home_team,away_team,kickoff_at,status,home_goals,away_goals,details&kickoff_at=gte.${from}&kickoff_at=lte.${to}`);
   const todo = rows.filter((m) => !["POSTPONED", "CANCELLED"].includes(m.status) && !(m.status === "FINISHED" && m.details?.live?.done));
   const rep: Record<string, unknown> = { jogos: todo.map((m) => m.id) };
+  // tabela do Brasileirão ao vivo: atualiza enquanto houver jogo da rodada em andamento (do Grêmio ou não)
+  let lt: Awaited<ReturnType<typeof updateLiveTable>> | null = null;
+  try {
+    const soon = new Date(now.getTime() + 5 * 60_000).toISOString(), ago = new Date(now.getTime() - 3 * 3600_000).toISOString();
+    const brOn = await D.select<{ id: number }>("br_round", `select=id&status=not.in.(FINISHED,POSTPONED,CANCELLED)&kickoff_at=lte.${soon}&kickoff_at=gte.${ago}&limit=1`);
+    if (brOn.length || todo.some((m) => m.competition === "Brasileirão")) { lt = await updateLiveTable(env, now); rep.tabela = lt.info; }
+  } catch (e) { rep.tabela = "ERRO: " + (e as Error).message; }
   if (!todo.length) return { ...rep, avisos: await sendPending(env, now) };
   const leagueOf = Object.fromEntries(ESPN_LEAGUES.map((l) => [l.name, l.slug]));
   // durante o jogo, confere 1 vez por minuto se as narrações (lives) continuam no ar
@@ -942,11 +955,207 @@ export async function runLive(env: Env, now = new Date()): Promise<Record<string
       // primeira vez que o modo ao vivo vê um jogo já começado: guarda os avisos como "já enviados" (não dispara tudo de uma vez)
       const firstLook = !m.details?.live && cur.status !== "TIMED";
       alerts.push(...list.map((a) => firstLook ? { ...a, sent_at: now.toISOString() } : a));
+      if (m.competition === "Brasileirão" && lt?.table.length) {
+        try {
+          const prev = await D.select<{ key: string; state: NoteState }>("match_notes", `select=key,state&match_id=eq.${m.id}&order=created_at.desc,id.desc`);
+          const notes = tableNotes(m, cur, lt.base, lt.games, prev[0]?.state ?? null, prev.some((p) => p.key.endsWith(":fim")));
+          await D.insertIgnore("match_notes", notes.map((n) => ({ ...n, created_at: now.toISOString() })));
+        } catch (e) { rep.comentarios = "ERRO: " + (e as Error).message; }
+      }
       rep[String(m.id)] = `${cur.status} ${cur.home_goals ?? "-"}x${cur.away_goals ?? "-"} ${cur.details.live?.clock ?? ""}`.trim();
     } catch (e) { rep[String(m.id)] = "ERRO: " + (e as Error).message; }
   }
   await D.insertIgnore("alerts", alerts);
   return { ...rep, avisos: await sendPending(env, now) };
+}
+
+// ---------- 5b. Tabela do Brasileirão AO VIVO e comentários na timeline ----------
+// A tabela oficial (football-data, tabela "standings") demora a contar os jogos que acabaram. Por isso o servidor
+// guarda os jogos do dia (ESPN, tabela "br_round") e monta a tabela ao vivo ("standings_live"): a oficial mais os
+// placares dos jogos em andamento ou recém-encerrados que ela ainda não contou. Para saber se a oficial já contou um
+// jogo, cada jogo guarda quantos jogos cada time tinha na tabela oficial antes de começar (home_before/away_before):
+// se a oficial ainda mostra esse número, o jogo ainda não entrou e o servidor soma o placar.
+export type StandRow = ReturnType<typeof standingRow>;
+export type RoundGame = {
+  id: number; kickoff_at: string; status: string; home_name: string; away_name: string;
+  home_fd: number | null; away_fd: number | null; home_before: number | null; away_before: number | null;
+  home_goals: number | null; away_goals: number | null; clock: string | null;
+};
+export type LiveRow = StandRow & { prev_position: number; live: boolean; playing: string | null; espn_name: string | null };
+
+const norm = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z]/g, "");
+// nomes do football-data que não batem com os da ESPN
+const FD_ALIAS: Record<string, string[]> = {
+  paranaense: ["athleticopr", "athletico", "atleticoparanaense"], mineiro: ["atleticomg", "atleticomineiro"],
+  americamineiro: ["americamg"], goianiense: ["atleticogo", "atleticogoianiense"], atleticogoianiense: ["atleticogo"],
+  bragantino: ["redbullbragantino", "rbbragantino"], vascodagama: ["vasco"], clubedoremo: ["remo"], sportrecife: ["sport"],
+  ceara: ["cearasc"], fortaleza: ["fortalezaec"],
+};
+/** Liga o time da ESPN ao time da tabela oficial (football-data) pelo nome. */
+export function fdIdFor(names: string[], base: StandRow[]): number | null {
+  const ns = names.filter(Boolean).map(norm);
+  const same = base.find((r) => ns.includes(norm(r.team)) || (FD_ALIAS[norm(r.team)] ?? []).some((a) => ns.includes(a)));
+  if (same) return same.team_id;
+  const part = base.filter((r) => ns.some((n) => n.length >= 4 && (norm(r.team).includes(n) || n.includes(norm(r.team)))));
+  return part.length === 1 ? part[0].team_id : null;
+}
+const isOn = (st: string) => st === "IN_PLAY" || st === "PAUSED";
+/** Monta a tabela ao vivo: oficial + jogos que ela ainda não contou (em andamento ou já encerrados). */
+export function liveTable(base: StandRow[], games: RoundGame[]): LiveRow[] {
+  const rows = new Map(base.map((r) => [r.team_id, { ...r, prev_position: r.position, live: false, playing: null as string | null, espn_name: null as string | null }]));
+  for (const g of games) {
+    for (const [fd, name] of [[g.home_fd, g.home_name], [g.away_fd, g.away_name]] as const) { const r = fd != null ? rows.get(fd) : null; if (r) r.espn_name = name; }
+    if (!(isOn(g.status) || g.status === "FINISHED") || g.home_goals == null || g.away_goals == null) continue;
+    const sides = [[g.home_fd, g.home_before, g.home_goals, g.away_goals, g.away_name], [g.away_fd, g.away_before, g.away_goals, g.home_goals, g.home_name]] as const;
+    for (const [fd, before, gf, ga, opp] of sides) {
+      const r = fd != null ? rows.get(fd) : null;
+      if (!r) continue;
+      if (isOn(g.status)) { r.live = true; r.playing = `${gf} x ${ga} ${opp}${g.clock ? ` · ${g.clock}` : ""}`; }
+      if (before == null || r.played > before) continue; // a tabela oficial já contou este jogo
+      r.played++; r.goals_for += gf; r.goals_against += ga; r.goal_diff += gf - ga;
+      if (gf > ga) { r.won++; r.points += 3; } else if (gf === ga) { r.draw++; r.points += 1; } else r.lost++;
+    }
+  }
+  const list = [...rows.values()].sort((a, b) => b.points - a.points || b.won - a.won || b.goal_diff - a.goal_diff || b.goals_for - a.goals_for || a.prev_position - b.prev_position);
+  return list.map((r, i) => ({ ...r, position: i + 1 }));
+}
+/** Data de hoje em Brasília no formato da ESPN (AAAAMMDD). */
+export function brDate(now: Date): string {
+  return new Date(now.getTime() - 3 * 3600_000).toISOString().slice(0, 10).replace(/-/g, "");
+}
+/** Jogos do dia do Brasileirão (ESPN) no formato da tabela br_round; guarda o "antes" dos jogos que ainda não começaram. */
+export function roundRows(events: EspnEvent[], base: StandRow[], have: Map<number, RoundGame>): RoundGame[] {
+  const played = new Map(base.map((r) => [r.team_id, r.played]));
+  const out: RoundGame[] = [];
+  for (const ev of events) {
+    const c = ev.competitions?.[0]; if (c?.competitors?.length !== 2) continue;
+    const row = espnMatchRow(ev, "Brasileirão");
+    const comp = (ha: string) => c.competitors.find((x) => x.homeAway === ha)!;
+    const names = (x: EspnCompetitor) => [x.team.shortDisplayName ?? "", x.team.displayName ?? ""];
+    const old = have.get(row.id);
+    const home_fd = old?.home_fd ?? fdIdFor(names(comp("home")), base), away_fd = old?.away_fd ?? fdIdFor(names(comp("away")), base);
+    // "antes": anotado quando o jogo ainda não terminou (jogo visto pela 1ª vez já encerrado fica sem, e não é somado)
+    const before = (fd: number | null, prev: number | null | undefined) => prev !== undefined && prev !== null ? prev
+      : fd != null && row.status !== "FINISHED" ? (played.get(fd) ?? null) : null;
+    const clockTxt = (ev as unknown as { status?: { displayClock?: string } }).status?.displayClock ?? (c as unknown as { status?: { displayClock?: string } }).status?.displayClock ?? null;
+    out.push({ id: row.id, kickoff_at: row.kickoff_at, status: row.status, home_name: row.home_team, away_name: row.away_team, home_fd, away_fd,
+      home_before: before(home_fd, old?.home_before), away_before: before(away_fd, old?.away_before),
+      home_goals: row.home_goals, away_goals: row.away_goals, clock: row.status === "PAUSED" ? "Intervalo" : row.status === "IN_PLAY" ? clockTxt : null });
+  }
+  return out;
+}
+/** Atualiza os jogos do dia e grava a tabela ao vivo. Devolve a tabela e os jogos usados. */
+export async function updateLiveTable(env: Env, now = new Date(), fetchRound = true): Promise<{ table: LiveRow[]; games: RoundGame[]; base: StandRow[]; info: string }> {
+  const D = db(env);
+  const base = await D.select<StandRow>("standings", "select=*&order=position");
+  if (!base.length) return { table: [], games: [], base, info: "sem tabela oficial" };
+  let info = "";
+  if (fetchRound) {
+    try {
+      const sb = await getJson<{ events?: EspnEvent[] }>(`${ESPN}/bra.1/scoreboard?dates=${brDate(now)}`, { "user-agent": UA, accept: "application/json" });
+      const evs = sb.events ?? [];
+      const have = evs.length ? await D.select<RoundGame>("br_round", `select=*&id=in.(${evs.map((e) => Number(e.id)).join(",")})`) : [];
+      const rows = roundRows(evs, base, new Map(have.map((h) => [h.id, h])));
+      await D.upsert("br_round", rows.map((r) => ({ ...r, updated_at: now.toISOString() })));
+      if (now.getUTCMinutes() < 10) await D.del("br_round", `kickoff_at=lt.${new Date(now.getTime() - 10 * 86400_000).toISOString()}`);
+      info = `${rows.length} jogos hoje (${rows.filter((r) => isOn(r.status)).length} em andamento)`;
+    } catch (e) { info = "ERRO jogos do dia: " + (e as Error).message; }
+  }
+  const games = await D.select<RoundGame>("br_round", `select=*&kickoff_at=gte.${new Date(now.getTime() - 5 * 86400_000).toISOString()}`);
+  const table = liveTable(base, games);
+  await D.upsert("standings_live", table.map((r) => ({ ...r, updated_at: now.toISOString() })), "position");
+  return { table, games, base, info };
+}
+
+// Comentários automáticos na timeline: depois de cada gol do jogo do Grêmio (e quando um gol em outro jogo muda a
+// posição do Grêmio), o servidor escreve como fica o Grêmio na tabela. Ficam na tabela match_notes.
+export type NoteState = { pos: number; above: number[]; hg: number; ag: number; pts: number; scores: Record<string, string> };
+export type MatchNote = { key: string; match_id: number; min: string | null; goal: number | null; text: string | null; state: NoteState };
+const ord = (n: number) => `${n}º`;
+const andList = (a: string[]) => a.length <= 1 ? a.join("") : `${a.slice(0, -1).join(", ")} e ${a[a.length - 1]}`;
+function zoneMove(from: number, to: number, total: number): string {
+  const z4 = (p: number) => p > total - 4, g6 = (p: number) => p <= 6;
+  if (to === 1 && from !== 1) return ", assumindo a liderança!";
+  if (from === 1 && to !== 1) return ", perdendo a liderança";
+  if (z4(from) && !z4(to)) return ", saindo da zona de rebaixamento!";
+  if (!z4(from) && z4(to)) return ", entrando na zona de rebaixamento";
+  if (!g6(from) && g6(to)) return ", entrando no G-6, zona da Libertadores!";
+  if (g6(from) && !g6(to)) return ", saindo do G-6";
+  return "";
+}
+function stateOf(table: LiveRow[], gid: number, hg: number, ag: number, games: RoundGame[]): NoteState {
+  const me = table.find((r) => r.team_id === gid)!;
+  return { pos: me.position, pts: me.points, above: table.filter((r) => r.position < me.position).map((r) => r.team_id), hg, ag,
+    scores: Object.fromEntries(games.filter((g) => isOn(g.status) || g.status === "FINISHED").map((g) => [String(g.id), `${g.home_goals ?? 0}-${g.away_goals ?? 0}`])) };
+}
+/** Frase sobre a mudança de posição do Grêmio entre dois momentos. */
+export function moveText(before: NoteState, after: NoteState, nameOf: (id: number) => string, total: number): { passed: string[]; passedBy: string[]; text: string } {
+  const passed = before.above.filter((id) => !after.above.includes(id)).map(nameOf);
+  const passedBy = after.above.filter((id) => !before.above.includes(id)).map(nameOf);
+  const z = zoneMove(before.pos, after.pos, total);
+  let text: string;
+  if (after.pos < before.pos) text = `o Grêmio passa ${andList(passed)} e sobe para ${ord(after.pos)}${z || "!"}`;
+  else if (after.pos > before.pos) text = `o Grêmio é ultrapassado por ${andList(passedBy)} e cai para ${ord(after.pos)}${z || "."}`;
+  else if (passed.length || passedBy.length) text = `o Grêmio passa ${andList(passed)}, mas é ultrapassado por ${andList(passedBy)} e segue em ${ord(after.pos)}.`;
+  else text = `o Grêmio segue em ${ord(after.pos)}, com ${after.pts} pontos.`;
+  if (!/[.!]$/.test(text)) text += ".";
+  return { passed, passedBy, text };
+}
+/** Comentários novos para o jogo do Grêmio no Brasileirão. "last" = último estado anotado (null na 1ª vez). */
+export function tableNotes(m: LiveMatch, cur: { status: string; home_goals: number | null; away_goals: number | null; details: MatchDetails },
+  base: StandRow[], games: RoundGame[], last: NoteState | null, hasFim: boolean): MatchNote[] {
+  const me = base.find((r) => r.is_gremio); if (!me) return [];
+  const gid = me.team_id;
+  const hg = cur.home_goals ?? 0, ag = cur.away_goals ?? 0;
+  const started = isOn(cur.status) || cur.status === "FINISHED";
+  if (!started) return [];
+  // o placar do jogo do Grêmio vem do resumo (mais rápido que o placar do dia)
+  const withScore = (h: number, a: number) => games.map((g) => g.id === m.id ? { ...g, status: cur.status, home_goals: h, away_goals: a } : g);
+  if (!games.some((g) => g.id === m.id)) return [];
+  const nowGames = withScore(hg, ag);
+  const now = stateOf(liveTable(base, nowGames), gid, hg, ag, nowGames);
+  const min = cur.details.live?.clock ?? null;
+  const key = (k: string) => `m${m.id}:${k}`;
+  if (!last) return [{ key: key("base"), match_id: m.id, min, goal: null, text: null, state: now }];
+  const names = new Map<number, string>();
+  for (const g of games) { if (g.home_fd != null) names.set(g.home_fd, g.home_name); if (g.away_fd != null) names.set(g.away_fd, g.away_name); }
+  const nameOf = (id: number) => names.get(id) ?? base.find((r) => r.team_id === id)?.team ?? "?";
+  const total = base.length;
+  const out: MatchNote[] = [];
+  // 1) gols em outros jogos que mudaram a posição do Grêmio
+  const ownBefore = withScore(last.hg, last.ag);
+  const mid = stateOf(liveTable(base, ownBefore), gid, last.hg, last.ag, ownBefore);
+  const changed = games.filter((g) => g.id !== m.id && (isOn(g.status) || g.status === "FINISHED") && last.scores[String(g.id)] !== `${g.home_goals ?? 0}-${g.away_goals ?? 0}`);
+  const same = (x: number[], y: number[]) => [...x].sort().join() === [...y].sort().join();
+  if (changed.length && (mid.pos !== last.pos || !same(mid.above, last.above))) {
+    const mv = moveText(last, mid, nameOf, total);
+    if (mv.passed.length || mv.passedBy.length) {
+      const where = andList(changed.map((g) => `${g.home_name} ${g.home_goals ?? 0} x ${g.away_goals ?? 0} ${g.away_name}`));
+      out.push({ key: key(`o:${changed.map((g) => `${g.id}=${g.home_goals ?? 0}-${g.away_goals ?? 0}`).join(",")}`), match_id: m.id, min, goal: null,
+        text: `${changed.length > 1 ? "Gols em outros jogos" : "Gol em outro jogo"} (${where}): ${mv.text}`, state: mid });
+    }
+  }
+  // 2) gol no jogo do Grêmio
+  if (hg + ag > last.hg + last.ag) {
+    const gs = isGremio(m.home_team) ? "home" : "away";
+    const scored = (gs === "home" ? hg : ag) > (gs === "home" ? last.hg : last.ag);
+    const mv = moveText(mid, now, nameOf, total);
+    const txt = now.pos !== mid.pos || mv.passed.length || mv.passedBy.length ? `Com esse resultado, ${mv.text}`
+      : scored ? `Com esse gol, o Grêmio chega a ${now.pts} pontos e segue em ${ord(now.pos)}.`
+      : `Com esse resultado, o Grêmio segue em ${ord(now.pos)}, com ${now.pts} pontos.`;
+    out.push({ key: key(`g${hg + ag}`), match_id: m.id, min, goal: hg + ag, text: txt, state: now });
+  }
+  // 3) fim de jogo
+  if (cur.status === "FINISHED" && !hasFim) {
+    const gs = isGremio(m.home_team) ? "home" : "away";
+    const ours = gs === "home" ? hg : ag, theirs = gs === "home" ? ag : hg;
+    const res = ours > theirs ? `com a vitória por ${ours} x ${theirs}` : ours === theirs ? `com o empate em ${ours} x ${theirs}` : `com a derrota por ${theirs} x ${ours}`;
+    const others = games.some((x) => x.id !== m.id && isOn(x.status));
+    const z = now.pos > total - 4 ? " (zona de rebaixamento)" : now.pos <= 6 ? " (G-6, zona da Libertadores)" : "";
+    out.push({ key: key("fim"), match_id: m.id, min: "Fim", goal: null,
+      text: `Fim de jogo: ${res}, o Grêmio fica com ${now.pts} pontos, em ${ord(now.pos)}${z}${others ? ", com outros jogos da rodada ainda em andamento" : ""}.`, state: now });
+  }
+  return out;
 }
 
 // ---------- 6. Avisos de notícias, vídeos e lives ----------
@@ -1272,7 +1481,8 @@ export async function run(env: Env, now = new Date(), opts: { force?: boolean; p
   await Promise.all([
     collectSites(env, sources, rep, opts.pauseMs ?? 1200, acc),
     collectChannels(env, sources, rep, daily, acc),
-    hourly ? collectMatches(env, rep, now).catch((e) => { rep.jogos = "ERRO: " + (e as Error).message; }) : Promise.resolve(),
+    (hourly ? collectMatches(env, rep, now).catch((e) => { rep.jogos = "ERRO: " + (e as Error).message; }) : Promise.resolve())
+      .then(() => collectStandings(env, rep, now)),
   ]);
   rep.avisos.push(`Coleta em ${Math.round((Date.now() - t0) / 1000)} s`);
   rep.avisos.push("Lives: " + await refreshLives(env, now).catch((e) => "ERRO " + (e as Error).message));

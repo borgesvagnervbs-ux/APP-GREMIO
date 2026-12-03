@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { Image, Pressable, ScrollView, Text, View } from "react-native";
 import { YouTubePlayer } from "../../components/player";
 import { Empty, Header, Loading, MatchCard, s, Section, useLoad } from "../../components/ui";
-import { cityPt, FINISHED, narratesMatch, getLives, getMatch, isLiveMatch, nearKickoff, sourceIcon, ytId, type Item, type Lineup, type Match, type MatchEvent, type Player, type TeamStats } from "../../lib/data";
+import { cityPt, FINISHED, narratesMatch, getLives, getMatch, isLiveMatch, nearKickoff, sourceIcon, withNotes, ytId, type Item, type Lineup, type Match, type MatchEvent, type MatchNote, type Player, type TeamStats, type TimelineItem } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -60,6 +60,8 @@ export default function Jogo() {
   const goals = ev.filter((e) => GOALS.includes(e.type));
   const cards = ev.filter((e) => e.type === "amarelo" || e.type === "vermelho");
   const subs = ev.filter((e) => e.type === "sub");
+  const notes = m.notes ?? [];
+  const row = (x: TimelineItem, i: number) => x.note ? <NoteRow key={"n" + x.note.key} n={x.note} /> : <EventRow key={i} e={x.e!} team={team(x.e!.side)} />;
   const info = (label: string, value: string | null | undefined) => value ? (
     <View style={[s.row, { justifyContent: "space-between", gap: 12, paddingVertical: 8, borderTopWidth: 1, borderTopColor: t.line }]}>
       <Text style={{ color: t.muted, fontSize: 13 }}>{label}</Text>
@@ -104,7 +106,7 @@ export default function Jogo() {
 
         {live ? <>
           <Section title="Lance a lance" note="atualiza sozinho a cada 10 s" />
-          {card(ev.length ? [...ev].reverse().map((e, i) => <EventRow key={i} e={e} team={team(e.side)} />) : <Text style={{ color: t.muted }}>Os lances aparecem aqui assim que acontecem.</Text>)}
+          {card(ev.length || notes.length ? withNotes(ev, notes).reverse().map(row) : <Text style={{ color: t.muted }}>Os lances aparecem aqui assim que acontecem.</Text>)}
         </> : null}
 
         {!live ? card(<>
@@ -119,7 +121,7 @@ export default function Jogo() {
 
         {done ? (!d ? <Empty>O resumo deste jogo ainda está sendo preparado. Volte em alguns minutos.</Empty> : <>
           <Section title="Gols" />
-          {card(goals.length ? goals.map((g, i) => <EventRow key={i} e={g} team={team(g.side)} />) : <Text style={{ color: t.muted }}>Sem gols.</Text>)}
+          {card(goals.length || notes.length ? withNotes(goals, notes).map(row) : <Text style={{ color: t.muted }}>Sem gols.</Text>)}
 
           {cards.length ? <><Section title="Cartões" />{card(cards.map((c, i) => <EventRow key={i} e={c} team={team(c.side)} />))}</> : null}
 
@@ -135,6 +137,20 @@ export default function Jogo() {
       </ScrollView>
     </View>
   );
+}
+
+/** Comentário automático: como fica o Grêmio na tabela (aparece logo depois do gol). */
+function NoteRow({ n }: { n: MatchNote }) {
+  const t = useTheme();
+  return (
+    <View style={[s.row, { gap: 10, paddingVertical: 7, alignItems: "flex-start" }]}>
+      <Text style={{ width: 52, color: t.muted, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{n.min && !/^fim|encerrado/i.test(n.min) ? n.min : ""}</Text>
+      <View style={{ width: 22, alignItems: "center" }}><Text style={{ fontSize: 16, color: t.blue, fontWeight: "800" }}>⇅</Text></View>
+      <View style={{ flex: 1, backgroundColor: t.chip, borderLeftWidth: 3, borderLeftColor: t.blue, borderRadius: 6, paddingVertical: 6, paddingHorizontal: 10 }}>
+        <Text style={{ color: t.blue, fontSize: 11, fontWeight: "800", letterSpacing: 0.5, textTransform: "uppercase" }}>Tabela do Brasileirão</Text>
+        <Text style={{ color: t.fg, fontWeight: "600", fontSize: 14 }}>{n.text}</Text>
+      </View>
+    </View>);
 }
 
 /** Cartãozinho amarelo ou vermelho. */
