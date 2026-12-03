@@ -211,3 +211,59 @@ console.log("\nOK: todos os testes do coletor passaram.");
   assert.equal(ids.length, 6); assert.ok(ids.includes("velha") && !ids.includes("a0") && ids.includes("a24") && !ids.includes("nova"));
   console.log("ok limpeza");
 }
+
+{ // lances da narração (dados reais de Corinthians 3x1 Grêmio, 29/11/2026), em ordem com gols, cartões e substituições
+  const T = (id: string, name: string) => ({ id, displayName: name });
+  const COR = T("874", "Corinthians"), GRE = T("6273", "Grêmio");
+  const pl = (type: string, team: object | null, period: number, clock: number, disp: string, names: string[] = []) =>
+    ({ type: { type, text: type }, team, period: { number: period }, clock: { value: clock, displayValue: disp }, participants: names.map(ath) });
+  const c = (seq: number, secs: number, text: string, play: object | null) => ({ sequence: seq, time: { value: secs }, text, play });
+  const S = {
+    header: { competitions: [{ competitors: [{ homeAway: "home", team: COR }, { homeAway: "away", team: GRE }] }] },
+    keyEvents: [
+      { type: { text: "Kickoff", type: "kickoff" }, clock: { value: 0, displayValue: "" }, period: { number: 1 }, team: null, participants: null },
+      { type: { text: "Goal", type: "goal" }, clock: { value: 503, displayValue: "9'" }, period: { number: 1 }, team: COR, participants: [ath("Yuri Alberto")] },
+      { type: { text: "Goal", type: "goal" }, clock: { value: 2700, displayValue: "45'+2'" }, period: { number: 1 }, team: GRE, participants: [ath("Francis Amuzu")] },
+      { type: { text: "Halftime", type: "halftime" }, clock: { value: 2700, displayValue: "45'+8'" }, period: { number: 1 }, team: null, participants: null },
+      { type: { text: "Start 2nd Half", type: "start-2nd-half" }, clock: { value: 2700, displayValue: "45'" }, period: { number: 2 }, team: null, participants: null },
+      { type: { text: "Substitution", type: "substitution" }, clock: { value: 3632, displayValue: "61'" }, period: { number: 2 }, team: GRE, participants: [ath("Filip Krovinovic"), ath("Carlos Vinícius")] },
+    ],
+    commentary: [
+      c(4, 141, "Attempt saved. Breno Bidon (Corinthians) left footed shot from more than 35 yards is saved in the bottom right corner by Weverton (Grêmio). Assisted by Matheuzinho.", pl("shot-on-target", COR, 1, 141, "3'", ["Breno Bidon"])),
+      c(5, 217, "Corner, Corinthians. Conceded by Fabián Balbuena.", pl("corner-awarded", COR, 1, 217, "4'")),
+      c(9, 503, "Goal! Corinthians 1, Grêmio 0. Yuri Alberto (Corinthians) right footed shot.", pl("goal", COR, 1, 503, "9'", ["Yuri Alberto"])),
+      c(17, 1331, "Offside, Corinthians. Matheus Bidu is caught offside.", pl("offside", COR, 1, 1331, "23'", ["André Carrillo"])),
+      c(40, 2769, "Attempt saved. Carlos Vinícius (Grêmio) left footed shot from the right side of the box is saved in the bottom left corner by Hugo Souza (Corinthians). Assisted by Marlon with a cross.", pl("shot-on-target", GRE, 1, 2700, "45'+2'", ["Carlos Vinícius"])),
+      c(41, 2773, "Goal! Corinthians 3, Grêmio 1. Francis Amuzu (Grêmio) left footed shot.", pl("goal", GRE, 1, 2700, "45'+2'", ["Francis Amuzu"])),
+      c(45, 2889, "Attempt missed. Kaio César (Corinthians) right footed shot from the right side of the box misses to the left. Assisted by Yuri Alberto following a fast break.", pl("shot-off-target", COR, 1, 2700, "45'+4'", ["Kaio"])),
+      c(48, 3131, "First Half ends, Corinthians 3, Grêmio 1.", pl("halftime", null, 1, 2700, "45'+8'")),
+      c(59, 3185, "Delay in match because of an injury Yuri Alberto (Corinthians).", pl("start-delay", COR, 2, 3185, "54'")),
+      c(62, 3489, "André Ramalho (Corinthians) hits the right post with a header from the centre of the box. Assisted by Rodrigo Garro with a cross.", pl("shot-hit-woodwork", COR, 2, 3489, "59'", ["André Ramalho"])),
+      c(63, 3491, "Attempt blocked. Raniele (Corinthians) right footed shot from the centre of the box is blocked.", pl("shot-blocked", COR, 2, 3491, "59'", ["Raniele"])),
+      c(65, 3632, "Substitution, Grêmio. Filip Krovinovic replaces Carlos Vinícius.", pl("substitution", GRE, 2, 3632, "61'", ["Filip Krovinovic", "Carlos Vinícius"])),
+      c(85, 5155, "Attempt missed. Caio Paulista (Grêmio) header from the centre of the box misses to the right. Assisted by Marlon with a cross following a set piece situation.", pl("shot-off-target", GRE, 2, 5155, "86'", ["Caio Paulista"])),
+      c(80, 2000, "Foul by Breno Bidon (Corinthians).", pl("foul", COR, 1, 56, "1'", ["Breno Bidon"])),
+    ],
+  };
+  const d = summaryToDetails(S as any);
+  const row = (e: any) => `${e.min} ${e.type} ${e.side ?? "-"} ${e.player}${e.other ? " | " + e.other : ""}`;
+  assert.deepEqual(d.events.map(row), [
+    " inicio - ",
+    "3' chute_gol home Breno Bidon | chute de esquerda de muito longe · defesa de Weverton · passe de Matheuzinho",
+    "4' escanteio home  | cedido por Fabián Balbuena",
+    "9' gol home Yuri Alberto",
+    "23' impedimento home Matheus Bidu",
+    "45'+2' cruzamento away Carlos Vinícius | Marlon cruza para Carlos Vinícius · chute de esquerda pela direita da área · defesa de Hugo Souza",
+    "45'+2' gol away Francis Amuzu",
+    "45'+4' chute_fora home Kaio César | chute de direita pela direita da área · para fora, pela esquerda · em contra-ataque · passe de Yuri Alberto",
+    "45'+8' intervalo - ",
+    "45' segundo_tempo - ",
+    "54' parada home Yuri Alberto | atendimento médico",
+    "59' trave home André Ramalho | cabeceio do meio da área · na trave direita · cruzamento de Rodrigo Garro",
+    "59' chute_bloqueado home Raniele | chute de direita do meio da área · bloqueado pela defesa",
+    "61' sub away Filip Krovinovic | Carlos Vinícius",
+    "86' cruzamento away Caio Paulista | Marlon cruza para Caio Paulista · cabeceio do meio da área · para fora, pela direita · em bola parada",
+  ]);
+  assert.ok(!("k" in d.events[1]), "a chave de ordem não vai para o banco");
+  console.log("ok lances da narração");
+}

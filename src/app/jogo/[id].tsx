@@ -1,11 +1,11 @@
-// Tela do jogo: antes (ficha e escalações), AO VIVO (lance a lance, atualiza a cada 30 s, e narrações
+// Tela do jogo: antes (ficha e escalações), AO VIVO (estatísticas e lance a lance, atualiza a cada 10 s, e narrações
 // dos canais do torcedor) e depois (resumo com gols, cartões, substituições e escalações).
 import { router, useLocalSearchParams } from "expo-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Image, Pressable, ScrollView, Text, View } from "react-native";
 import { YouTubePlayer } from "../../components/player";
 import { Empty, Header, Loading, MatchCard, s, Section, useLoad } from "../../components/ui";
-import { cityPt, FINISHED, getLives, getMatch, isLiveMatch, nearKickoff, sourceIcon, ytId, type Item, type Lineup, type Match, type MatchEvent, type Player } from "../../lib/data";
+import { cityPt, FINISHED, getLives, getMatch, isLiveMatch, nearKickoff, sourceIcon, ytId, type Item, type Lineup, type Match, type MatchEvent, type Player, type TeamStats } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -15,6 +15,15 @@ const PERIOD_TXT: Partial<Record<MatchEvent["type"], string>> = {
   inicio: "Começou o jogo", intervalo: "Fim do 1º tempo", segundo_tempo: "Começou o 2º tempo",
   fim_tempo: "Fim do tempo normal", prorrogacao: "Começou a prorrogação", penaltis: "Disputa de pênaltis",
 };
+/** Lances: nome do lance e ícone (sem vermelho). */
+const PLAY_TXT: Partial<Record<MatchEvent["type"], [string, string]>> = {
+  chute_gol: ["Chute no gol", "🧤"], chute_fora: ["Chute para fora", "↗"], chute_bloqueado: ["Chute bloqueado", "🛡"],
+  trave: ["Bola na trave!", "🥅"], cruzamento: ["Cruzamento perigoso", "↪"], escanteio: ["Escanteio", "⚑"],
+  impedimento: ["Impedimento", "⊘"], parada: ["Jogo parado", "✚"],
+};
+// cores pedidas pelo torcedor só para estes símbolos: cartões e setas de substituição
+const YELLOW = "#facc15", RED = "#dc2626", GREEN = "#16a34a";
+const LIVE_EVERY = 10_000;
 
 export default function Jogo() {
   const t = useTheme();
@@ -22,14 +31,19 @@ export default function Jogo() {
   const { prefs } = useSession();
   const { byId } = useSources();
   const channels = prefs?.channels ?? [];
-  const [fast, setFast] = useState(false);
+  // jogo ao vivo: a cada 10 s; perto do início: a cada 30 s; nos outros casos: a cada 5 min
+  const [every, setEvery] = useState(5 * 60_000);
   const [playing, setPlaying] = useState<string | null>(null);
+  const livesRef = useRef<{ at: number; list: Item[] }>({ at: 0, list: [] });
   const { data, loading, error, reload } = useLoad<{ m: Match | null; lives: Item[] }>(async () => {
-    const [m, lives] = await Promise.all([getMatch(Number(id)), getLives(channels).catch(() => [] as Item[])]);
+    // as narrações (lives dos canais) mudam devagar: busca de novo a cada 30 s, não a cada 10 s
+    const fresh = Date.now() - livesRef.current.at > 25_000;
+    const [m, lives] = await Promise.all([getMatch(Number(id)), fresh ? getLives(channels).catch(() => [] as Item[]) : Promise.resolve(null)]);
+    if (lives) livesRef.current = { at: Date.now(), list: lives.filter((l) => l.live_status === "live") };
     if (m) m.live = m.details?.live ?? null;
-    setFast(nearKickoff(m));
-    return { m, lives: lives.filter((l) => l.live_status === "live") };
-  }, [id, channels.join()], { m: null, lives: [] }, fast ? 30_000 : 5 * 60_000);
+    setEvery(m && isLiveMatch(m) ? LIVE_EVERY : nearKickoff(m) ? 30_000 : 5 * 60_000);
+    return { m, lives: livesRef.current.list };
+  }, [id, channels.join()], { m: null, lives: [] }, every);
   const m = data.m;
   const back = () => (router.canGoBack() ? router.back() : router.replace("/jogos"));
   const close = <Pressable onPress={back} accessibilityRole="button" style={{ paddingVertical: 6, paddingHorizontal: 12, borderRadius: 8, backgroundColor: "#fff" }}>
@@ -83,8 +97,10 @@ export default function Jogo() {
       <ScrollView contentContainerStyle={[s.wrap, { gap: 10, paddingVertical: 14, paddingBottom: 40 }]}>
         <MatchCard m={m} />
 
+        {live || done ? <StatsCard m={m} /> : null}
+
         {live ? <>
-          <Section title="Lance a lance" note="atualiza sozinho a cada 30 s" />
+          <Section title="Lance a lance" note="atualiza sozinho a cada 10 s" />
           {card(ev.length ? [...ev].reverse().map((e, i) => <EventRow key={i} e={e} team={team(e.side)} />) : <Text style={{ color: t.muted }}>Os lances aparecem aqui assim que acontecem.</Text>)}
           {narration}
         </> : null}
@@ -120,34 +136,117 @@ export default function Jogo() {
   );
 }
 
-function Badge({ text, dark }: { text: string; dark?: boolean }) {
-  const t = useTheme();
-  return <Text style={{ fontSize: 10, fontWeight: "800", paddingHorizontal: 5, paddingVertical: 1, borderRadius: 3, overflow: "hidden",
-    backgroundColor: dark ? "#000" : t.chip, color: dark ? "#fff" : t.fg, borderWidth: 1, borderColor: dark ? "#000" : t.line }}>{text}</Text>;
+/** Cartãozinho amarelo ou vermelho. */
+function CardIcon({ red }: { red?: boolean }) {
+  return <View accessibilityLabel={red ? "Cartão vermelho" : "Cartão amarelo"}
+    style={{ width: 11, height: 15, borderRadius: 2, backgroundColor: red ? RED : YELLOW, borderWidth: 1, borderColor: "rgba(0,0,0,0.15)", transform: [{ rotate: "8deg" }] }} />;
+}
+
+/** Setas da substituição: verde para cima (entrou) e vermelha para baixo (saiu). */
+function SubIcon() {
+  return <View style={{ alignItems: "center" }} accessibilityLabel="Substituição">
+    <Text style={{ color: GREEN, fontSize: 12, lineHeight: 13 }}>▲</Text>
+    <Text style={{ color: RED, fontSize: 12, lineHeight: 13 }}>▼</Text>
+  </View>;
 }
 
 function EventRow({ e, team }: { e: MatchEvent; team: string }) {
   const t = useTheme();
+  // Grêmio em azul; adversário em preto (ou branco no tema escuro)
+  const teamColor = /gr[eê]mio/i.test(team) ? t.blue : t.fg;
   const period = PERIOD_TXT[e.type];
+  const time = (color: string) => <Text style={{ width: 52, color, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{e.min}</Text>;
+  const slot = (child: React.ReactNode) => <View style={{ width: 22, alignItems: "center" }}>{child}</View>;
   if (period) return (
     <View style={[s.row, { gap: 10, paddingVertical: 7 }]}>
-      <Text style={{ width: 52, color: t.muted, fontWeight: "700", fontVariant: ["tabular-nums"] }}>{e.min}</Text>
-      <Text style={{ width: 22, textAlign: "center", color: t.fg }}>⏱</Text>
+      {time(t.muted)}
+      {slot(<Text style={{ color: t.fg }}>⏱</Text>)}
       <Text style={{ flex: 1, color: t.fg, fontWeight: "800", textTransform: "uppercase", letterSpacing: 0.5, fontSize: 13 }}>{period}</Text>
     </View>);
-  const icon = ({ gol: "⚽", penalti: "⚽", contra: "⚽", penalti_perdido: "✕", amarelo: "", vermelho: "", sub: "⇄" } as Record<string, string>)[e.type] ?? "";
+  const play = PLAY_TXT[e.type];
+  if (play) return (
+    <View style={[s.row, { gap: 10, paddingVertical: 6, alignItems: "flex-start" }]}>
+      {time(t.muted)}
+      {slot(<Text style={{ color: e.type === "escanteio" ? t.blue : t.fg, fontSize: 15 }}>{play[1]}</Text>)}
+      <View style={{ flex: 1 }}>
+        <Text style={{ color: t.fg, fontWeight: "600", fontSize: 14 }}>{play[0]} <Text style={{ color: teamColor, fontWeight: "800" }}>· {team}</Text></Text>
+        {e.player || e.other ? <Text style={{ color: t.muted, fontSize: 12 }}>{[e.type === "cruzamento" ? "" : e.player, e.other].filter(Boolean).join(" · ")}</Text> : null}
+      </View>
+    </View>);
+  if (e.type === "sub") return (
+    <View style={[s.row, { gap: 10, paddingVertical: 7, alignItems: "center" }]}>
+      {time(t.blue)}
+      {slot(<SubIcon />)}
+      <View style={{ flex: 1 }}>
+        <Text style={{ color: t.fg, fontWeight: "600" }}><Text style={{ color: GREEN }}>▲ </Text>Entrou {e.player}</Text>
+        <Text style={{ color: t.fg }}><Text style={{ color: RED }}>▼ </Text>Saiu {e.other ?? "?"}</Text>
+        <Text style={{ color: t.muted, fontSize: 12 }}>{team}</Text>
+      </View>
+    </View>);
+  const icon = ({ gol: "⚽", penalti: "⚽", contra: "⚽", penalti_perdido: "✕" } as Record<string, string>)[e.type] ?? "";
   const extra = e.type === "gol" && e.other ? `assistência: ${e.other}` : e.type === "penalti" ? "de pênalti" : e.type === "contra" ? "gol contra"
-    : e.type === "sub" ? `saiu ${e.other ?? "?"}` : null;
+    : e.type === "amarelo" ? "cartão amarelo" : e.type === "vermelho" ? "cartão vermelho" : e.type === "penalti_perdido" ? "pênalti perdido" : null;
+  const goal = GOALS.includes(e.type);
   return (
     <View style={[s.row, { gap: 10, paddingVertical: 7 }]}>
-      <Text style={{ width: 52, color: t.blue, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{e.min}</Text>
-      {e.type === "amarelo" ? <Badge text="CA" /> : e.type === "vermelho" ? <Badge text="CV" dark /> : <Text style={{ width: 22, textAlign: "center", color: t.fg }}>{icon}</Text>}
+      {time(t.blue)}
+      {slot(e.type === "amarelo" ? <CardIcon /> : e.type === "vermelho" ? <CardIcon red /> : <Text style={{ color: t.fg }}>{icon}</Text>)}
       <View style={{ flex: 1 }}>
-        <Text style={{ color: t.fg, fontWeight: "600" }}>{e.type === "sub" ? `Entrou ${e.player}` : e.player}</Text>
+        <Text style={{ color: t.fg, fontWeight: goal ? "800" : "600" }}>{goal ? `GOL! ${e.player}` : e.player}</Text>
         <Text style={{ color: t.muted, fontSize: 12 }}>{team}{extra ? ` · ${extra}` : ""}</Text>
       </View>
     </View>
   );
+}
+
+/** Card de estatísticas: posse de bola, finalizações, escanteios, passes certos e cartões de cada time. */
+function StatsCard({ m }: { m: Match }) {
+  const t = useTheme();
+  const h = m.details?.stats?.home ?? null, a = m.details?.stats?.away ?? null;
+  const gremioAway = /gr[eê]mio/i.test(m.away_team) && !/gr[eê]mio/i.test(m.home_team);
+  // Grêmio sempre em azul; o adversário em preto (ou branco no tema escuro)
+  const cH = gremioAway ? t.fg : t.blue, cA = gremioAway ? t.blue : t.fg;
+  const box = (children: React.ReactNode) => <View style={[s.card, { backgroundColor: t.surface, borderColor: t.line, padding: 12 }]}>{children}</View>;
+  if (!h && !a) return FINISHED.includes(m.status) ? null : box(<>
+    <Text style={[s.h3, { color: t.fg }]}>Estatísticas</Text>
+    <Text style={{ color: t.muted, marginTop: 4 }}>As estatísticas aparecem aqui assim que o jogo começar.</Text>
+  </>);
+  const n = (x: TeamStats | null, k: keyof TeamStats) => x?.[k] ?? null;
+  const pass = (x: TeamStats | null) => (x?.totalPasses ? Math.round((100 * (x.accuratePasses ?? 0)) / x.totalPasses) : null);
+  const row = (label: string, hv: number | null, av: number | null, pct = false, extra?: [React.ReactNode, React.ReactNode]) => {
+    if (hv == null && av == null) return null;
+    const hh = hv ?? 0, aa = av ?? 0, sum = hh + aa;
+    const share = sum ? hh / sum : 0.5;
+    const txt = (v: number | null) => (v == null ? "–" : pct ? `${Math.round(v)}%` : String(v));
+    return (
+      <View key={label} style={{ paddingVertical: 7, borderTopWidth: 1, borderTopColor: t.line }}>
+        <View style={[s.row, { justifyContent: "space-between" }]}>
+          <View style={[s.row, { gap: 6, minWidth: 56 }]}><Text style={{ color: cH, fontWeight: "800", fontSize: 15, fontVariant: ["tabular-nums"] }}>{txt(hv)}</Text>{extra?.[0]}</View>
+          <Text style={{ color: t.muted, fontSize: 13, fontWeight: "600" }}>{label}</Text>
+          <View style={[s.row, { gap: 6, minWidth: 56, justifyContent: "flex-end" }]}>{extra?.[1]}<Text style={{ color: cA, fontWeight: "800", fontSize: 15, fontVariant: ["tabular-nums"] }}>{txt(av)}</Text></View>
+        </View>
+        {sum > 0 ? <View style={{ flexDirection: "row", height: 5, borderRadius: 3, overflow: "hidden", marginTop: 5, backgroundColor: t.chip, gap: 2 }}>
+          <View style={{ flex: share, backgroundColor: cH, borderRadius: 3 }} />
+          <View style={{ flex: 1 - share, backgroundColor: cA, borderRadius: 3 }} />
+        </View> : null}
+      </View>
+    );
+  };
+  const yH = n(h, "yellowCards"), yA = n(a, "yellowCards"), rH = n(h, "redCards"), rA = n(a, "redCards");
+  return box(<>
+    <View style={[s.row, { justifyContent: "space-between", marginBottom: 6 }]}>
+      <Text style={{ color: cH, fontWeight: "800", flex: 1 }} numberOfLines={1}>{m.home_team}</Text>
+      <Text style={[s.h3, { color: t.fg }]}>Estatísticas</Text>
+      <Text style={{ color: cA, fontWeight: "800", flex: 1, textAlign: "right" }} numberOfLines={1}>{m.away_team}</Text>
+    </View>
+    {row("Posse de bola", n(h, "possessionPct"), n(a, "possessionPct"), true)}
+    {row("Finalizações", n(h, "totalShots"), n(a, "totalShots"))}
+    {row("Finalizações no gol", n(h, "shotsOnTarget"), n(a, "shotsOnTarget"))}
+    {row("Escanteios", n(h, "wonCorners"), n(a, "wonCorners"))}
+    {row("Passes certos", pass(h), pass(a), true)}
+    {row("Cartões amarelos", yH, yA, false, [<CardIcon key="h" />, <CardIcon key="a" />])}
+    {row("Cartões vermelhos", rH, rA, false, [<CardIcon key="h" red />, <CardIcon key="a" red />])}
+  </>);
 }
 
 function PlayerRow({ p }: { p: Player }) {
@@ -158,9 +257,9 @@ function PlayerRow({ p }: { p: Player }) {
       <Text style={{ width: 32, color: t.muted, fontSize: 11, fontWeight: "700" }}>{p.pos === "SUB" ? "" : p.pos}</Text>
       <Text style={{ flex: 1, color: t.fg }} numberOfLines={1}>{p.name}</Text>
       {p.goals ? <Text style={{ color: t.fg }}>{"⚽".repeat(p.goals)}</Text> : null}
-      {p.card === "amarelo" ? <Badge text="CA" /> : p.card === "vermelho" ? <Badge text="CV" dark /> : null}
-      {p.out ? <Text style={{ color: t.muted, fontSize: 12 }}>⇣ {p.out}</Text> : null}
-      {p.in ? <Text style={{ color: t.blue, fontSize: 12, fontWeight: "700" }}>⇡ {p.in}</Text> : null}
+      {p.card === "amarelo" ? <CardIcon /> : p.card === "vermelho" ? <CardIcon red /> : null}
+      {p.out ? <Text style={{ color: t.muted, fontSize: 12 }}><Text style={{ color: RED }}>▼</Text> {p.out}</Text> : null}
+      {p.in ? <Text style={{ color: t.blue, fontSize: 12, fontWeight: "700" }}><Text style={{ color: GREEN }}>▲</Text> {p.in}</Text> : null}
     </View>
   );
 }
