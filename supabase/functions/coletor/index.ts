@@ -1074,13 +1074,16 @@ export type MatchNote = { key: string; match_id: number; min: string | null; goa
 const ord = (n: number) => `${n}º`;
 const andList = (a: string[]) => a.length <= 1 ? a.join("") : `${a.slice(0, -1).join(", ")} e ${a[a.length - 1]}`;
 function zoneMove(from: number, to: number, total: number): string {
-  const z4 = (p: number) => p > total - 4, g6 = (p: number) => p <= 6;
+  // vagas de 2026: 1º ao 7º Libertadores (5 diretas + 2 na fase prévia), 8º ao 13º Sul-Americana (o Grêmio já tem vaga pela Copa do Brasil)
+  const z4 = (p: number) => p > total - 4, g6 = (p: number) => p <= 7, sula = (p: number) => p > 7 && p <= 13;
   if (to === 1 && from !== 1) return ", assumindo a liderança!";
   if (from === 1 && to !== 1) return ", perdendo a liderança";
   if (z4(from) && !z4(to)) return ", saindo da zona de rebaixamento!";
   if (!z4(from) && z4(to)) return ", entrando na zona de rebaixamento";
-  if (!g6(from) && g6(to)) return ", entrando no G-6, zona da Libertadores!";
-  if (g6(from) && !g6(to)) return ", saindo do G-6";
+  if (!g6(from) && g6(to)) return ", entrando no G-7, zona da Libertadores!";
+  if (g6(from) && !g6(to)) return sula(to) ? ", saindo do G-7 e indo para a zona da Sul-Americana" : ", saindo do G-7";
+  if (!sula(from) && sula(to)) return ", entrando na zona da Sul-Americana!";
+  if (sula(from) && !sula(to) && !g6(to)) return ", saindo da zona da Sul-Americana";
   return "";
 }
 function stateOf(table: LiveRow[], gid: number, hg: number, ag: number, games: RoundGame[]): NoteState {
@@ -1151,7 +1154,7 @@ export function tableNotes(m: LiveMatch, cur: { status: string; home_goals: numb
     const ours = gs === "home" ? hg : ag, theirs = gs === "home" ? ag : hg;
     const res = ours > theirs ? `com a vitória por ${ours} x ${theirs}` : ours === theirs ? `com o empate em ${ours} x ${theirs}` : `com a derrota por ${theirs} x ${ours}`;
     const others = games.some((x) => x.id !== m.id && isOn(x.status));
-    const z = now.pos > total - 4 ? " (zona de rebaixamento)" : now.pos <= 6 ? " (G-6, zona da Libertadores)" : "";
+    const z = now.pos > total - 4 ? " (zona de rebaixamento)" : now.pos <= 7 ? " (G-7, zona da Libertadores)" : now.pos <= 13 ? " (zona da Sul-Americana)" : "";
     out.push({ key: key("fim"), match_id: m.id, min: "Fim", goal: null,
       text: `Fim de jogo: ${res}, o Grêmio fica com ${now.pts} pontos, em ${ord(now.pos)}${z}${others ? ", com outros jogos da rodada ainda em andamento" : ""}.`, state: now });
   }

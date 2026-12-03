@@ -5,7 +5,7 @@ import * as WebBrowser from "expo-web-browser";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Image as RNImage, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { ago, cityPt, dateTime, notePt, duration, compLogo, localCrest, sourceIcon, ytId, FINISHED, isLiveMatch, until, views, type Item, type Match, type Source, type Standing, type Where } from "../lib/data";
+import { ago, brZone, cityPt, dateTime, notePt, duration, compLogo, localCrest, sourceIcon, ytId, FINISHED, isLiveMatch, until, views, type Item, type Match, type Source, type Standing, type Where } from "../lib/data";
 import { BRAND, CREST_URL, SHADES, useTheme, type Theme } from "../lib/theme";
 
 export const DISPLAY = Platform.select({ web: "'Barlow Condensed','Arial Narrow',system-ui,sans-serif", default: undefined });
@@ -328,12 +328,16 @@ export function StandingsTable({ rows, zones = true, total }: { rows: Standing[]
   // tabela ao vivo: quantas posições subiu (+) ou caiu (−) em relação à tabela oficial
   const moved = (r: Standing) => (r.prev_position && r.prev_position !== r.position ? r.prev_position - r.position : 0);
   const isLive = rows.some((r) => r.live || moved(r));
+  // cores das vagas (sem vermelho): Libertadores azul, pré-Libertadores azul-claro, Sul-Americana cinza, rebaixamento preto
+  const zoneColor: Record<string, string> = { lib: t.blue, pre: "#7cc0f2", sula: "#9aa5b1", down: t.fg, none: "transparent" };
+  const legend = (c: string, txt: string) => <View key={txt} style={[s.row, { gap: 6 }]}><View style={{ width: 10, height: 10, backgroundColor: c }} /><Text style={{ color: t.muted, fontSize: 11 }}>{txt}</Text></View>;
+  const gremioLib = rows.some((r) => r.is_gremio && brZone(r, total ?? rows.length) === "lib" && r.position > 5);
   const cell = (txt: string | number, w: number, bold?: boolean, color?: string) => <Text style={{ width: w, textAlign: "center", color: color ?? t.fg, fontWeight: bold ? "700" : "400", fontVariant: ["tabular-nums"] }}>{txt}</Text>;
   return (
     <View style={[s.card, { backgroundColor: t.surface, borderColor: t.line, paddingVertical: 6 }]}>
       <View style={[s.row, s.trow, { borderLeftWidth: 4, borderLeftColor: "transparent" }]}>{head("#", 26)}<View style={{ flex: 1 }}>{head("Time", 100, true)}</View>{head("P", 34)}{head("J", 28)}{head("V", 28)}{head("SG", 34)}</View>
       {rows.map((r) => (
-        <View key={r.position} style={[s.row, s.trow, r.is_gremio && { backgroundColor: t.chip }, { borderTopColor: t.line, borderTopWidth: StyleSheet.hairlineWidth, borderLeftWidth: 4, borderLeftColor: !zones ? "transparent" : r.position <= 6 ? t.blue : r.position > (total ?? rows.length) - 4 ? t.fg : "transparent" }]}>
+        <View key={r.position} style={[s.row, s.trow, r.is_gremio && { backgroundColor: t.chip }, { borderTopColor: t.line, borderTopWidth: StyleSheet.hairlineWidth, borderLeftWidth: 4, borderLeftColor: zones ? zoneColor[brZone(r, total ?? rows.length) ?? "none"] : "transparent" }]}>
           {cell(r.position, 26, true, r.is_gremio ? t.blue : undefined)}
           <View style={[s.row, { flex: 1, gap: 8, minWidth: 0 }]}><TeamCrest uri={r.crest} team={r.team} />
             <View style={{ flexShrink: 1, minWidth: 0 }}>
@@ -348,8 +352,11 @@ export function StandingsTable({ rows, zones = true, total }: { rows: Standing[]
       ))}
       <View style={[s.row, { gap: 14, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 4, flexWrap: "wrap" }]}>
         {zones ? <>
-          <View style={[s.row, { gap: 6 }]}><View style={{ width: 10, height: 10, backgroundColor: t.blue }} /><Text style={{ color: t.muted, fontSize: 11 }}>Libertadores (1º ao 6º)</Text></View>
-          <View style={[s.row, { gap: 6 }]}><View style={{ width: 10, height: 10, backgroundColor: t.fg }} /><Text style={{ color: t.muted, fontSize: 11 }}>Rebaixamento (4 últimos)</Text></View>
+          {legend(t.blue, "Libertadores (1º ao 5º)")}
+          {legend(zoneColor.pre, "Pré-Libertadores (6º e 7º)")}
+          {legend(zoneColor.sula, "Sul-Americana (8º ao 13º)")}
+          {legend(t.fg, "Rebaixamento (4 últimos)")}
+          {gremioLib ? <Text style={{ color: t.blue, fontSize: 11, fontWeight: "700" }}>Grêmio: vaga direta na Libertadores por ser finalista da Copa do Brasil</Text> : null}
         </> : null}
         <Text style={{ color: t.muted, fontSize: 11 }}>P pontos · J jogos · V vitórias · SG saldo</Text>
         {isLive ? <Text style={{ color: t.blue, fontSize: 11, fontWeight: "700" }}>● Tabela ao vivo: já conta os placares dos jogos em andamento (▲▼ = posições em relação à tabela oficial)</Text> : null}
