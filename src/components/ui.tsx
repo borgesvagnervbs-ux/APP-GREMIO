@@ -325,6 +325,9 @@ export function MatchCard({ m, highlight, onPress }: { m: Match; highlight?: boo
 export function StandingsTable({ rows, zones = true, total }: { rows: Standing[]; zones?: boolean; total?: number }) {
   const t = useTheme();
   const head = (txt: string, w: number, left?: boolean) => <Text style={{ width: w, color: t.muted, fontSize: 11, fontWeight: "600", textAlign: left ? "left" : "center" }}>{txt}</Text>;
+  // tabela ao vivo: quantas posições subiu (+) ou caiu (−) em relação à tabela oficial
+  const moved = (r: Standing) => (r.prev_position && r.prev_position !== r.position ? r.prev_position - r.position : 0);
+  const isLive = rows.some((r) => r.live || moved(r));
   const cell = (txt: string | number, w: number, bold?: boolean, color?: string) => <Text style={{ width: w, textAlign: "center", color: color ?? t.fg, fontWeight: bold ? "700" : "400", fontVariant: ["tabular-nums"] }}>{txt}</Text>;
   return (
     <View style={[s.card, { backgroundColor: t.surface, borderColor: t.line, paddingVertical: 6 }]}>
@@ -333,7 +336,13 @@ export function StandingsTable({ rows, zones = true, total }: { rows: Standing[]
         <View key={r.position} style={[s.row, s.trow, r.is_gremio && { backgroundColor: t.chip }, { borderTopColor: t.line, borderTopWidth: StyleSheet.hairlineWidth, borderLeftWidth: 4, borderLeftColor: !zones ? "transparent" : r.position <= 6 ? t.blue : r.position > (total ?? rows.length) - 4 ? t.fg : "transparent" }]}>
           {cell(r.position, 26, true, r.is_gremio ? t.blue : undefined)}
           <View style={[s.row, { flex: 1, gap: 8, minWidth: 0 }]}><TeamCrest uri={r.crest} team={r.team} />
-            <Text numberOfLines={1} style={{ color: r.is_gremio ? t.blue : t.fg, fontWeight: r.is_gremio ? "700" : "400", flexShrink: 1 }}>{r.team}</Text></View>
+            <View style={{ flexShrink: 1, minWidth: 0 }}>
+              <View style={[s.row, { gap: 5 }]}>
+                <Text numberOfLines={1} style={{ color: r.is_gremio ? t.blue : t.fg, fontWeight: r.is_gremio ? "700" : "400", flexShrink: 1 }}>{r.team}</Text>
+                {moved(r) ? <Text style={{ color: moved(r)! > 0 ? t.blue : t.muted, fontSize: 11, fontWeight: "800" }}>{moved(r)! > 0 ? `▲${moved(r)}` : `▼${-moved(r)!}`}</Text> : null}
+              </View>
+              {r.live && r.playing ? <Text numberOfLines={1} style={{ color: t.blue, fontSize: 11, fontWeight: "700" }}>● {r.playing}</Text> : null}
+            </View></View>
           {cell(r.points, 34, true)}{cell(r.played, 28)}{cell(r.won, 28)}{cell(r.goal_diff > 0 ? `+${r.goal_diff}` : r.goal_diff, 34)}
         </View>
       ))}
@@ -343,6 +352,7 @@ export function StandingsTable({ rows, zones = true, total }: { rows: Standing[]
           <View style={[s.row, { gap: 6 }]}><View style={{ width: 10, height: 10, backgroundColor: t.fg }} /><Text style={{ color: t.muted, fontSize: 11 }}>Rebaixamento (4 últimos)</Text></View>
         </> : null}
         <Text style={{ color: t.muted, fontSize: 11 }}>P pontos · J jogos · V vitórias · SG saldo</Text>
+        {isLive ? <Text style={{ color: t.blue, fontSize: 11, fontWeight: "700" }}>● Tabela ao vivo: já conta os placares dos jogos em andamento (▲▼ = posições em relação à tabela oficial)</Text> : null}
       </View>
     </View>
   );

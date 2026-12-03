@@ -13,6 +13,8 @@ export type Match = {
   status: string; home_goals: number | null; away_goals: number | null;
   city?: string | null; note?: string | null; referee?: string | null;
   details?: MatchDetails | null;
+  /** Comentários sobre a tabela (Brasileirão), um depois de cada gol que muda a situação do Grêmio. */
+  notes?: MatchNote[];
   /** Versão leve dos detalhes, usada nas estatísticas (sem escalações). */
   events?: MatchEvent[] | null; stats?: { home: TeamStats | null; away: TeamStats | null } | null;
   /** Situação ao vivo (minuto, intervalo), atualizada a cada 10 segundos durante o jogo. */
@@ -31,7 +33,11 @@ export type Standing = {
   position: number; team: string; crest: string | null; played: number; won: number; draw: number;
   lost: number; points: number; goal_diff: number; is_gremio: boolean;
   competition?: string; grp?: string; goals_for?: number; goals_against?: number;
+  /** Tabela ao vivo do Brasileirão: posição na tabela oficial, se está jogando agora e o placar parcial. */
+  prev_position?: number | null; live?: boolean; playing?: string | null;
 };
+/** Comentário automático na timeline: como fica o Grêmio na tabela depois de um gol. */
+export type MatchNote = { key: string; min: string | null; goal: number | null; text: string };
 export type Prefs = { sites: string[]; channels: string[] };
 
 /** Títulos de verdade têm pelo menos 3 palavras (descarta lixo como "Tópicos"). */
@@ -106,9 +112,43 @@ export async function getMatches(): Promise<Match[]> {
 }
 
 export async function getMatch(id: number): Promise<Match | null> {
-  const r = await supabase.from("matches").select(MATCH_COLS + ",details").eq("id", id).maybeSingle();
+  const [r, n] = await Promise.all([
+    supabase.from("matches").select(MATCH_COLS + ",details").eq("id", id).maybeSingle(),
+    supabase.from("match_notes").select("key,min,goal,text").eq("match_id", id).not("text", "is", null).order("created_at").order("id"),
+  ]);
   if (r.error) throw new Error(r.error.message);
-  return r.data as Match | null;
+  const m = r.data as Match | null;
+  if (m) m.notes = n.error ? [] : (n.data as MatchNote[]);
+  return m;
+}
+
+const GOAL_TYPES = ["gol", "penalti", "contra"];
+/** Minuto do lance em número ("45'+2'" = 45,02); null quando não tem minuto. */
+export function minuteOf(min: string | null | undefined): number | null {
+  if (!min) return null;
+  if (/^(fim|encerrado)/i.test(min)) return 999;
+  if (/intervalo/i.test(min)) return 45.5;
+  const m = min.match(/(\d+)'?(?:\s*\+\s*(\d+))?/);
+  return m ? Number(m[1]) + Number(m[2] ?? 0) / 100 : null;
+}
+export type TimelineItem = { e: MatchEvent; note?: undefined } | { note: MatchNote; e?: undefined };
+/** Junta lances e comentários em ordem: o comentário de um gol logo depois dele; os outros, pelo minuto. */
+export function withNotes(events: MatchEvent[], notes: MatchNote[]): TimelineItem[] {
+  const out: TimelineItem[] = [];
+  const goalAt: number[] = [];
+  events.forEach((e, i) => { if (GOAL_TYPES.includes(e.type)) goalAt.push(i); });
+  const after = new Map<number, MatchNote[]>(); // índice do lance -> comentários logo depois dele
+  const put = (i: number, n: MatchNote) => after.set(i, [...(after.get(i) ?? []), n]);
+  for (const n of notes) {
+    if (n.goal != null && goalAt[n.goal - 1] != null) { put(goalAt[n.goal - 1], n); continue; }
+    const nm = minuteOf(n.min) ?? 999;
+    let last = -1, cur = -Infinity;
+    events.forEach((e, i) => { const v = minuteOf(e.min); if (v != null) cur = v; if (cur <= nm) last = i; });
+    put(last, n);
+  }
+  out.push(...(after.get(-1) ?? []).map((note) => ({ note })));
+  events.forEach((e, i) => { out.push({ e }); out.push(...(after.get(i) ?? []).map((note) => ({ note }))); });
+  return out;
 }
 
 export const isGremio = (name: string) => /gr[eê]mio/i.test(name);
@@ -303,11 +343,12 @@ export function num(n: number | null, dec = 1): string {
 
 export async function getStandings(): Promise<Standing[]> {
   // Brasileirão vem de "standings"; Gauchão, Libertadores e Sul-Americana (com grupos) de "standings_groups"
-  const [bra, groups] = await Promise.all([
-    supabase.from("standings").select("*").order("position"),
+  // Brasileirão: primeiro a tabela AO VIVO (oficial + placares dos jogos em andamento); se faltar, a oficial
+  const [live, groups] = await Promise.all([
+    supabase.from("standings_live").select("*").order("position"),
     supabase.from("standings_groups").select("*").order("position"),
   ]);
-  const rows: Standing[] = check(bra);
+  const rows: Standing[] = !live.error && live.data?.length ? (live.data as Standing[]) : check(await supabase.from("standings").select("*").order("position"));
   return [...rows.map((r) => ({ ...r, competition: "Brasileirão", grp: "" })), ...(groups.error ? [] : (groups.data as Standing[]))];
 }
 

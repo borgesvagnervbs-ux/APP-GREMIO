@@ -127,6 +127,7 @@ const soon = new Date(Date.now() + 18 * 60000).toISOString();
   if (u.host === "db.test") {
     if (u.pathname.endsWith("/sources") && (init.method ?? "GET") === "GET") return ok(sources);
     if (u.pathname.endsWith("/matches") && (init.method ?? "GET") === "GET") return ok([]);
+    if (/\/(standings|br_round)$/.test(u.pathname) && (init.method ?? "GET") === "GET") return ok([]);
     if (u.pathname.endsWith("/items") && (init.method ?? "GET") === "GET") return ok([{ id: "velha", source_id: "ge", kind: "noticia", published_at: "2018-10-07T17:09:02Z" }]);
     if (init.method === "DELETE") { deletes.push(u.pathname + u.search); return new Response(null, { status: 204 }); }
     if (init.method === "PATCH") { patches.push([u.search, JSON.parse(init.body)]); return new Response(null, { status: 204 }); }
@@ -174,7 +175,8 @@ assert.equal(bandNews.url, "https://www.band.com.br/esportes/gremio-1", "tira o 
 assert.equal(bandNews.title, "Grêmio - Inter: o que esperar - análise", "não corta título do Bing");
 assert.equal(rep.canais.bage, "2 vídeos, 1 live(s)");
 assert.equal(rep.canais.c_espn, "1 vídeos, 1 live(s)");
-assert.equal(rep.jogos, "2 jogos, 1 resumos, tabela com 2 times");
+assert.equal(rep.jogos, "2 jogos, 1 resumos");
+assert.ok(rep.avisos.includes("Tabela oficial: 2 times"), "tabela oficial a cada execução");
 const mDone = writes.matches.find((m) => m.id === 401841320);
 assert.equal(mDone.round, "Rodada 36"); assert.equal(mDone.referee, "Fulano de Tal");
 assert.equal(writes.matches.find((m) => m.id === 401841334).referee, null);
