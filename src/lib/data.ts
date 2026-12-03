@@ -50,23 +50,7 @@ export async function getSources(): Promise<Source[]> {
 export const GREMIO_SOURCES = new Set(["oficial", "gremiotv", "bage", "ccd", "careca"]);
 const GREMIO_RE = /gr[eê]mio|tricolor ga[uú]cho|imortal tricolor|\bgre-?nal\b|arena do gr/i;
 /** Só o que é sobre o Grêmio: fontes do Grêmio valem sempre; nas outras, o título ou o resumo precisa citar o clube. */
-const plain = (x: string) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-/** A live está narrando este jogo? No ar agora, começou perto do jogo e o título cita o Grêmio e o adversário
- *  (pré-jogo, pós-jogo, coletiva e melhores momentos ficam de fora). */
-export function narratesMatch(l: Item, m: Match, now = Date.now()): boolean {
-  if (l.live_status !== "live") return false;
-  const kick = Date.parse(m.kickoff_at);
-  if (l.live_starts_at && Date.parse(l.live_starts_at) < kick - 5 * 3600_000) return false;
-  if (now > kick + 4 * 3600_000) return false;
-  const t = plain(l.title);
-  if (!/gremio/.test(t)) return false;
-  if (/pre[ -]?jogo|pos[ -]?jogo|coletiva|entrevista|melhores momentos|gols de|resumo/.test(t)) return false;
-  const rival = plain(isGremio(m.home_team) ? m.away_team : m.home_team);
-  const words = rival.split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !["clube", "esporte", "sport", "club", "futebol"].includes(w));
-  if (/internacional/.test(rival)) words.push("inter", "gre-nal", "grenal");
-  return words.length ? words.some((w) => t.includes(w)) : true;
-}
-
+export { narratesMatch } from "./narration";
 export const aboutGremio = (i: Item) => GREMIO_SOURCES.has(i.source_id) || GREMIO_RE.test(i.title) || GREMIO_RE.test(i.summary ?? "");
 
 /** Notícias do Grêmio vindas só dos sites escolhidos (as mais recentes primeiro, mesmo que antigas). */
