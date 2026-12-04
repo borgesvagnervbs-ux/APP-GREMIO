@@ -6,6 +6,8 @@
 //               pelo domínio do site, ou o RSS próprio do site se cadastrado em feed_url).
 //   2. Canais -> lê os vídeos novos de cada canal pelo feed do YouTube, e pela API do
 //               YouTube descobre quais são lives agendadas/ao vivo, horário, views e duração.
+//               Para economizar cota, só pede detalhes dos vídeos novos (os já guardados são
+//               atualizados 1 vez por hora; as lives são conferidas à parte).
 //               1 vez por dia atualiza os inscritos e reordena o ranking dos canais.
 //   3. Jogos  -> 1 vez por hora: jogos da temporada e resumo de cada jogo (ESPN), rodada e árbitro
 //               (football-data.org). A cada execução: tabela oficial do Brasileirão (football-data) e
@@ -326,7 +328,9 @@ async function resolveChannel(env: Env, s: Source): Promise<{ id: string; subs: 
   return id ? { id, subs: null } : null;
 }
 
-async function collectChannels(env: Env, sources: Source[], rep: Report, daily: boolean, acc?: Acc) {
+/** refreshAll = true pede ao YouTube os detalhes de todos os vídeos do feed (views e duração atualizados);
+ *  false pede só os vídeos que ainda não estão no banco (economiza cota). */
+async function collectChannels(env: Env, sources: Source[], rep: Report, daily: boolean, acc?: Acc, refreshAll = true) {
   const D = db(env);
   const chans = sources.filter((s) => s.kind === "canal");
   if (!env.YOUTUBE_API_KEY) rep.avisos.push("Sem YOUTUBE_API_KEY: canais novos não são localizados e lives não são detectadas.");
@@ -354,8 +358,16 @@ async function collectChannels(env: Env, sources: Source[], rep: Report, daily: 
     }
   }));
 
-  // c) detalhes pela API: live agendada/ao vivo, horário, views, duração (1 unidade a cada 50 vídeos)
-  const ids = [...perChannel.values()].flat().map((e) => e.videoId!);
+  // c) detalhes pela API: live agendada/ao vivo, horário, views, duração (1 unidade a cada 50 vídeos).
+  //    Fora da atualização de hora em hora, os vídeos que já estão no banco ficam de fora: as views
+  //    deles são renovadas na próxima hora e as lives são conferidas por refreshLives.
+  const all = [...new Set([...perChannel.values()].flat().map((e) => e.videoId!))];
+  const known = new Set<string>();
+  if (!refreshAll && all.length) {
+    const have = await D.select<{ id: string }>("items", `select=id&id=in.(${all.map((v) => "v_" + v).join(",")})`).catch(() => []);
+    have.forEach((r) => known.add(r.id.slice(2)));
+  }
+  const ids = all.filter((v) => !known.has(v));
   const details = new Map<string, YtVideo>();
   if (env.YOUTUBE_API_KEY) {
     for (let i = 0; i < ids.length; i += 50) {
@@ -371,13 +383,14 @@ async function collectChannels(env: Env, sources: Source[], rep: Report, daily: 
   for (const s of ready) {
     const entries = perChannel.get(s.id);
     if (!entries) continue;
-    const rows = entries.map((e) => videoItem(s, e, details.get(e.videoId!)));
+    const rows = entries.filter((e) => !known.has(e.videoId!)).map((e) => videoItem(s, e, details.get(e.videoId!)));
+    const kept = entries.length - rows.length;
     try {
       if (acc) acc.items.push(...rows);
       await D.upsert("items", rows);
       await D.patchSource(s.id, { last_run_at: new Date().toISOString(), last_error: null });
       const lives = rows.filter((r) => r.kind === "live").length;
-      rep.canais[s.id] = `${rows.length} vídeos${lives ? `, ${lives} live(s)` : ""}`;
+      rep.canais[s.id] = `${rows.length} vídeos${lives ? `, ${lives} live(s)` : ""}${kept ? `, ${kept} já no banco` : ""}`;
     } catch (e) { rep.canais[s.id] = "ERRO ao gravar: " + (e as Error).message; }
   }
 
@@ -1349,6 +1362,8 @@ async function searchSites(q: string): Promise<Found[]> {
   catch { /* Google fora do ar: devolve só o endereço digitado, se houver */ }
   return out.slice(0, 8);
 }
+/** Buscas novas de canal por dia (cada uma custa 100 unidades da cota do YouTube). */
+export const SEARCH_LIMIT = 15;
 async function searchChannels(env: Env, q: string): Promise<Found[]> {
   if (!env.YOUTUBE_API_KEY) return [];
   const D = db(env);
@@ -1361,10 +1376,10 @@ async function searchChannels(env: Env, q: string): Promise<Found[]> {
     ids = (r.items ?? []).map((x) => x.id);
   }
   if (!ids.length) {
-    // a busca custa 100 da cota diária de 10.000: limite de 40 buscas novas por dia (o resto vem do cache)
+    // a busca custa 100 da cota diária de 10.000: limite de 15 buscas novas por dia (o resto vem do cache)
     const day = new Date(Date.now() - 86400_000).toISOString();
     const recent = await D.select<{ chave: string }>("busca_cache", `select=chave&chave=like.canal:*&criado_em=gte.${day}&limit=100`);
-    if (recent.length >= 40) throw new Error("Muitas buscas de canais hoje. Tente de novo amanhã, ou cole o link do canal (youtube.com/@nome).");
+    if (recent.length >= SEARCH_LIMIT) throw new Error("Muitas buscas de canais hoje. Tente de novo amanhã, ou cole o link do canal (youtube.com/@nome).");
     const r = await getJson<{ items?: { id: { channelId?: string } }[] }>(
       `${YT}/search?part=snippet&type=channel&maxResults=8&regionCode=BR&relevanceLanguage=pt&q=${encodeURIComponent(q)}&key=${env.YOUTUBE_API_KEY}`);
     ids = (r.items ?? []).map((x) => x.id.channelId!).filter(Boolean);
@@ -1483,7 +1498,7 @@ export async function run(env: Env, now = new Date(), opts: { force?: boolean; p
   const t0 = Date.now(); const since = new Date(t0 - 5000).toISOString();
   await Promise.all([
     collectSites(env, sources, rep, opts.pauseMs ?? 1200, acc),
-    collectChannels(env, sources, rep, daily, acc),
+    collectChannels(env, sources, rep, daily, acc, hourly),
     (hourly ? collectMatches(env, rep, now).catch((e) => { rep.jogos = "ERRO: " + (e as Error).message; }) : Promise.resolve())
       .then(() => collectStandings(env, rep, now)),
   ]);
