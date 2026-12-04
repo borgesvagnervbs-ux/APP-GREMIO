@@ -277,3 +277,22 @@ console.log("\nOK: todos os testes do coletor passaram.");
     { live_status: "live", live_starts_at: "2026-12-03T00:00:00Z" });
   console.log("ok conferência das lives");
 }
+
+{ // cota do YouTube: fora da hora cheia, só pede detalhes dos vídeos que ainda não estão no banco
+  const prev = (globalThis as any).fetch; const asked: string[] = []; const saved: string[] = [];
+  (globalThis as any).fetch = async (url: string, init: any = {}) => {
+    const u = new URL(url);
+    if (u.host === "db.test" && u.pathname.endsWith("/items") && (init.method ?? "GET") === "GET" && u.searchParams.get("id")?.startsWith("in."))
+      return new Response(JSON.stringify([{ id: "v_vid2" }]), { status: 200, headers: { "content-type": "application/json" } });
+    if (u.host === "db.test" && u.pathname.endsWith("/items") && init.method === "POST") saved.push(...JSON.parse(init.body).map((i: any) => i.id));
+    if (u.pathname === "/youtube/v3/videos") asked.push(...u.searchParams.get("id")!.split(","));
+    return prev(url, init);
+  };
+  const r2 = await run({ SUPABASE_URL: "https://db.test", SUPABASE_SERVICE_ROLE_KEY: "srv", YOUTUBE_API_KEY: "yt", FOOTBALL_DATA_KEY: "fd" }, new Date("2026-12-04T12:30:00Z"), { pauseMs: 0 });
+  assert.ok(!asked.includes("vid2"), "vídeo já guardado não gasta cota");
+  assert.ok(asked.includes("vid1"), "vídeo novo continua sendo consultado");
+  assert.ok(!saved.includes("v_vid2"), "vídeo já guardado não é regravado sem detalhes");
+  assert.equal(r2.canais.bage, "1 vídeos, 1 live(s), 1 já no banco");
+  (globalThis as any).fetch = prev;
+  console.log("ok economia da cota do YouTube");
+}
