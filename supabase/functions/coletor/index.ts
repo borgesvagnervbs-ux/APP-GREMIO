@@ -686,7 +686,7 @@ export function summaryToDetails(s: EspnSummary, gePlays?: MatchEvent[]): MatchD
 // ---------- Lance a lance do ge ----------
 // A ESPN só narra os lances (chutes, escanteios...) de alguns campeonatos; na Copa do Brasil, por exemplo, só traz cartões.
 // A página do jogo no ge (ge.globo.com/.../jogo/DD-MM-AAAA/time-time.ghtml) traz o lance a lance em português, com as
-// escalações. O modo ao vivo lê essa página a cada ~20 s e transforma cada lance em um item da timeline, com o time do lance.
+// escalações. O modo ao vivo lê essa página a cada ~10 s e transforma cada lance em um item da timeline, com o time do lance.
 type GeAthlete = { popularName?: string; name?: string; shirtNumber?: string; position?: { initials?: string } | null; substitutedBy?: unknown };
 type GeSquad = { lineUp?: GeAthlete[]; bench?: GeAthlete[]; formation?: string | null };
 type GeRawPlay = { id?: string; moment?: string; title?: string; period?: { id?: string; abbreviation?: string } | null;
@@ -892,8 +892,8 @@ async function geFetch(url: string): Promise<{ status: number; html: string }> {
   const r = await fetch(url, { headers: { "user-agent": UA, accept: "text/html" }, signal: AbortSignal.timeout(12000) });
   return { status: r.status, html: r.ok ? await r.text() : "" };
 }
-const GE_EVERY = 20_000;
-/** Lê (no máximo a cada 20 s) o lance a lance do ge para o jogo; devolve null se não for hora de ler. */
+const GE_EVERY = 9_000; // o ge guarda a página em cache por 10 s; o modo ao vivo roda a cada 10 s
+/** Lê (a cada execução do modo ao vivo, ~10 s) o lance a lance do ge para o jogo; devolve null se não for hora de ler. */
 export async function liveGe(m: LiveMatch, prev: GeInfo | undefined, now: Date): Promise<{ info: GeInfo; plays: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null } } | null> {
   if (prev?.at && now.getTime() - Date.parse(prev.at) < GE_EVERY) return null;
   let url = prev?.url ?? null;
@@ -1202,7 +1202,7 @@ export async function runLive(env: Env, now = new Date()): Promise<Record<string
   for (const m of todo) {
     try {
       const s = await getJson<EspnSummary>(`${ESPN}/${leagueOf[m.competition]}/summary?event=${m.id}`, { "user-agent": UA, accept: "application/json" }, 20000);
-      // lance a lance do ge (a cada ~20 s); nas outras vezes, repete os lances e escalações já guardados
+      // lance a lance do ge (a cada ~10 s); nas outras vezes, repete os lances e escalações já guardados
       let ge: Parameters<typeof liveFromSummary>[2];
       try {
         const g = isGremio(m.home_team) || isGremio(m.away_team) ? await liveGe(m, m.details?.ge, now) : null;
