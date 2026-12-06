@@ -474,18 +474,25 @@ export function espnMatchRow(ev: EspnEvent, competition: string) {
 
 // ----- resumo do jogo -----
 export type MatchEvent = { min: string; side: "home" | "away" | null;
-  type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType | PlayType; player: string; other?: string | null };
-/** Lances do jogo (vindos da narração da ESPN): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos e paradas por lesão. */
-export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada";
+  type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType | PlayType; player: string; other?: string | null;
+  /** Lances do ge: nome do lance (ex.: "Lateral no ataque") e ordem no tempo de jogo. */
+  label?: string; k?: number; g?: 1 };
+/** Lances do jogo (narração da ESPN ou lance a lance do ge): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos,
+ * paradas por lesão, laterais, faltas, jogadas perigosas, VAR e outros lances. */
+export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada"
+  | "chute" | "lateral" | "falta" | "perigo" | "var" | "lance";
 /** Marcos do jogo (sem jogador): início, intervalo, 2º tempo, fim do tempo normal, prorrogação e pênaltis. */
 export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
 /** Situação do jogo ao vivo, gravada pelo modo "ao vivo" (a cada minuto durante o jogo). */
 export type LiveInfo = { clock: string | null; period: number | null; state: string | null; done: boolean; at: string };
 export type Player = { n: string | null; name: string; pos: string; in?: string | null; out?: string | null; goals?: number; card?: "amarelo" | "vermelho" | null };
-export type Lineup = { team: string; formation: string | null; starters: Player[]; bench: Player[] };
+export type Lineup = { team: string; formation: string | null; starters: Player[]; bench: Player[]; src?: "ge" };
 export type TeamStats = Partial<Record<(typeof STAT_KEYS)[number], number>>;
 export type MatchDetails = { v: number; events: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null }; attendance: number | null;
-  stats: { home: TeamStats | null; away: TeamStats | null }; live?: LiveInfo };
+  stats: { home: TeamStats | null; away: TeamStats | null }; live?: LiveInfo;
+  /** Lance a lance do ge: endereço da página do jogo e quando foi lida pela última vez. */
+  ge?: GeInfo };
+export type GeInfo = { url: string | null; at: string | null; tried?: string | null; n?: number };
 /** Versão do formato do resumo: subir quando mudar, para o coletor baixar de novo os jogos antigos. */
 export const DETAILS_V = 2;
 export const STAT_KEYS = ["possessionPct", "totalShots", "shotsOnTarget", "wonCorners", "foulsCommitted", "yellowCards", "redCards",
@@ -604,7 +611,7 @@ export function orderKey(period: number | undefined, secs: number | undefined, d
   return per * 1e7 + t * 1e3 + (seq ?? 500) % 1000;
 }
 
-export function summaryToDetails(s: EspnSummary): MatchDetails {
+export function summaryToDetails(s: EspnSummary, gePlays?: MatchEvent[]): MatchDetails {
   const comps = s.header?.competitions?.[0]?.competitors ?? [];
   const sideOf = (team?: { id?: string; displayName?: string } | null): "home" | "away" | null => {
     const c = comps.find((x) => (team?.id && x.team?.id === team.id) || (team?.displayName && x.team?.displayName === team.displayName));
@@ -637,10 +644,11 @@ export function summaryToDetails(s: EspnSummary): MatchDetails {
     events.push({ min, side, type, player: names[0], other: names[1] ?? null });
     keys.push(orderKey(e.period?.number, pc?.secs ?? e.clock?.value, min, pc?.seq));
   }
-  const plays = playsFromCommentary(s.commentary ?? [], sideOf);
+  // lances: o lance a lance do ge (em português, mais completo) quando houver; se não, a narração da ESPN
+  const plays: (MatchEvent & { k: number })[] = gePlays?.length ? gePlays.map((e) => ({ ...e, k: e.k ?? 0 })) : playsFromCommentary(s.commentary ?? [], sideOf);
   if (plays.length) {
     // junta os lances com os eventos principais, em ordem de tempo
-    const all = [...events.map((e, i) => ({ e, k: keys[i], i })), ...plays.map(({ k, ...e }, j) => ({ e: e as MatchEvent, k, i: 1000 + j }))];
+    const all = [...events.map((e, i) => ({ e, k: keys[i], i })), ...plays.map(({ k, ...e }, j) => ({ e: (e.g ? { ...e, k } : e) as MatchEvent, k, i: 1000 + j }))];
     all.sort((a, b) => a.k - b.k || a.i - b.i);
     events.splice(0, events.length, ...all.map((x) => x.e));
   }
@@ -673,6 +681,235 @@ export function summaryToDetails(s: EspnSummary): MatchDetails {
   };
   return { v: DETAILS_V, events, lineups: { home: lineup("home"), away: lineup("away") }, attendance: s.gameInfo?.attendance || null,
     stats: { home: stats("home"), away: stats("away") } };
+}
+
+// ---------- Lance a lance do ge ----------
+// A ESPN só narra os lances (chutes, escanteios...) de alguns campeonatos; na Copa do Brasil, por exemplo, só traz cartões.
+// A página do jogo no ge (ge.globo.com/.../jogo/DD-MM-AAAA/time-time.ghtml) traz o lance a lance em português, com as
+// escalações. O modo ao vivo lê essa página a cada ~20 s e transforma cada lance em um item da timeline, com o time do lance.
+type GeAthlete = { popularName?: string; name?: string; shirtNumber?: string; position?: { initials?: string } | null; substitutedBy?: unknown };
+type GeSquad = { lineUp?: GeAthlete[]; bench?: GeAthlete[]; formation?: string | null };
+type GeRawPlay = { id?: string; moment?: string; title?: string; period?: { id?: string; abbreviation?: string } | null;
+  playType?: { id?: string; label?: string } | null; body?: { blocks?: { text?: string }[] } | null;
+  details?: { team?: { slug?: string; abbreviation?: string } | null; athlete?: { name?: string; popularName?: string; position?: unknown } | null } | null };
+
+/** Lê o JSON (objeto ou lista) que começa logo depois de `marker` no HTML. */
+export function jsonAfter(html: string, marker: string): unknown | null {
+  const at = html.indexOf(marker);
+  if (at < 0) return null;
+  let i = at + marker.length;
+  while (i < html.length && html[i] !== "[" && html[i] !== "{") i++;
+  const start = i;
+  let depth = 0, str = false;
+  for (; i < html.length; i++) {
+    const c = html[i];
+    if (str) { if (c === "\\") i++; else if (c === '"') str = false; continue; }
+    if (c === '"') str = true;
+    else if (c === "[" || c === "{") depth++;
+    else if (c === "]" || c === "}") { depth--; if (depth === 0) break; }
+  }
+  try { return JSON.parse(html.slice(start, i + 1)); } catch { return null; }
+}
+export const normPt = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const STOP = new Set(["de", "da", "do", "dos", "das", "e", "jr", "junior", "filho", "neto"]);
+function gePos(ini = ""): string {
+  if (ini === "GOL") return "GOL";
+  if (/^(ZA|LA|ZAG)/.test(ini)) return "DEF";
+  if (/^(VOL|MC|ME|MEI|MEC|MD|MAT)/.test(ini)) return "MEI";
+  if (/^(ATA|PD|PE|CA|SA)/.test(ini)) return "ATA";
+  return ini || "—";
+}
+type Who = { name: string; side: "home" | "away"; gk: boolean };
+/** Jogadores citados no texto, na ordem em que aparecem (nome completo do ge primeiro; sobrenome sozinho só se não for ambíguo). */
+export function mentions(text: string, people: Who[]): { who: Who; at: number; end: number }[] {
+  const t = normPt(text);
+  const found: { who: Who; at: number; end: number; full: boolean }[] = [];
+  const find = (needle: string, who: Who, full: boolean) => {
+    if (needle.length < 3) return;
+    const re = new RegExp(`(^|[^a-z0-9])${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "g");
+    for (let m; (m = re.exec(t));) { const at = m.index + m[1].length; found.push({ who, at, end: at + needle.length, full }); }
+  };
+  const tokenOwners = new Map<string, Who[]>();
+  for (const p of people) {
+    const full = normPt(p.name);
+    find(full, p, true);
+    for (const tok of full.split(/\s+/)) if (tok !== full && !STOP.has(tok)) tokenOwners.set(tok, [...(tokenOwners.get(tok) ?? []), p]);
+  }
+  const fullNames = new Set(people.map((p) => normPt(p.name)));
+  for (const [tok, owners] of tokenOwners) {
+    if (fullNames.has(tok)) continue; // "Marlon" é o nome de um jogador; não vale como sobrenome de "Marlon Freitas"
+    const sides = new Set(owners.map((o) => o.side));
+    if (owners.length === 1 || sides.size === 1) find(tok, owners[0], false);
+  }
+  // tira os trechos que ficam dentro de um nome maior ("Marlon" dentro de "Marlon Freitas")
+  found.sort((a, b) => a.at - b.at || (b.end - b.at) - (a.end - a.at));
+  const out: { who: Who; at: number; end: number }[] = [];
+  for (const f of found) { const last = out[out.length - 1]; if (last && f.at < last.end) continue; out.push(f); }
+  return out;
+}
+/** Minuto no formato da ESPN (20', 45'+2', 67') e posição na linha do tempo, a partir do "moment" do ge (19:47 do 1º tempo...). */
+export function geClock(moment: string | undefined, periodId = "", seq = 0): { min: string; k: number } | null {
+  const m = (moment ?? "").match(/^(\d+):(\d+)/);
+  if (!m) return null;
+  const mm = Number(m[1]), ss = Number(m[2]);
+  const pid = periodId.toUpperCase();
+  const extra = /PRORROGA/.test(pid);
+  const second = /SEGUNDO/.test(pid);
+  if (!extra && !second && !/PRIMEIRO/.test(pid)) return null; // pré-jogo, intervalo, pênaltis
+  const per = extra ? (second ? 4 : 3) : second ? 2 : 1;
+  const base = [0, 0, 45, 90, 105][per], len = per <= 2 ? 45 : 15;
+  const abs = mm >= base ? mm : mm + base; // o ge pode contar o 2º tempo a partir de 0 ou de 45
+  const end = base + len;
+  const min = abs >= end ? `${end}'+${abs - end + 1}'` : `${abs + 1}'`;
+  return { min, k: per * 1e7 + (abs * 60 + ss) * 1e3 + (seq % 1000) };
+}
+const SHOT = /finaliz|chut|cabece|arremat|emend|bate (de|com|para|firme|colocado|cruzado|rasteiro)|bateu|testa |toque de cobertura|voleio|bicicleta/;
+const SAVE = /defes|defend|espalm|encaix|salva|goleiro [a-z ]{0,30}(fica|segura|pega)|nas maos d/;
+const BLOCK = /bloque|travad|trava |desvia|afasta|corta|na zaga|interce/;
+const WIDE = /para fora|por cima|ao lado|pela linha de fundo|tiro de meta|longe do gol|sem direcao|raspando|isola|passa perto/;
+const COMMIT = /comete (a |uma |nova )?falta|faz (a |uma )?falta|derruba|falta (em|sobre|de) |atinge|parado com falta/;
+/** Tipo do lance e quem ganhou (ou atacou), pelo texto do ge. */
+export function classifyGe(textIn: string, title: string, playType: string, people: Who[], teams: { home: string[]; away: string[] },
+  geTeam: "home" | "away" | null, geAthleteGk: boolean): { type: PlayType; label: string; side: "home" | "away" | null } {
+  const text = normPt(textIn), all = normPt(title + " " + textIn);
+  const opp = (x: "home" | "away" | null) => x === "home" ? "away" : x === "away" ? "home" : null;
+  const ms = mentions(textIn, people);
+  const field = ms.find((m) => !m.who.gk) ?? null;
+  let actor: "home" | "away" | null = field?.who.side ?? null;
+  // sem jogador citado: nome do time no texto ("Palmeiras troca passes"), ou time marcado pelo ge (se for o goleiro, o lance é do outro time)
+  const teamAt = (side: "home" | "away") => Math.min(...teams[side].map((w) => { const r = new RegExp(`(^|[^a-z])${w}([^a-z]|$)`).exec(text); return r ? r.index : 1e9; }));
+  const hAt = teamAt("home"), aAt = teamAt("away");
+  const defendingWord = (at: number) => /(defesa|gol|goleiro|area|campo de defesa|zaga|marcacao) d[oa]s? $/.test(text.slice(Math.max(0, at - 30), at + 1));
+  let byName: "home" | "away" | null = null;
+  if (hAt < 1e9 || aAt < 1e9) { const first = hAt <= aAt ? "home" : "away"; byName = defendingWord(Math.min(hAt, aAt)) ? opp(first) : first; }
+  if (!actor) actor = byName ?? (geTeam ? (geAthleteGk ? opp(geTeam) : geTeam) : null);
+  if (!field && ms.length && !actor) actor = opp(ms[0].who.side); // só o goleiro citado: quem atacou foi o outro time
+  // time dito com todas as letras: "escanteio para o Grêmio", "lateral a favor do Palmeiras"
+  const explicit = (what: string): "home" | "away" | null => {
+    for (const side of ["home", "away"] as const) for (const w of teams[side])
+      if (new RegExp(`${what}[a-z ]{0,25}(a favor d[oa]|para o|para a|do|da) ${w}`).test(all)) return side;
+    return null;
+  };
+  const before = (re: RegExp) => { const r = re.exec(text); if (!r) return null; const m = ms.filter((x) => x.at < r.index).pop(); return m?.who ?? null; };
+  const attack = /campo de ataque|no ataque|perto da area|entrada da area|na area|intermediaria/.test(text);
+  if (playType === "VAR" || /\bvar\b/.test(all)) return { type: "var", label: "VAR", side: explicit("(escanteio|lateral|falta|penalti|var|revis|monitor)") };
+  if (/\btrave|travessao|no poste/.test(text)) return { type: "trave", label: "Bola na trave!", side: actor };
+  if (/penalti|penalidade/.test(all) && !/defende o penalti|perde o penalti|desperdica/.test(text))
+    return { type: "perigo", label: /assinala|marca|marcou|e penalti|pede/.test(all) ? "Pênalti marcado" : "Pênalti", side: explicit("(penalti|penalidade)") ?? actor };
+  if (/atendimento|sangramento|machuc|lesao|sente dores|sente a coxa|cai no gramado/.test(text)) return { type: "parada", label: "Jogo parado", side: actor };
+  if (SHOT.test(text)) {
+    if (SAVE.test(all)) return { type: "chute_gol", label: "Chute no gol", side: actor };
+    if (WIDE.test(text)) return { type: "chute_fora", label: "Chute para fora", side: actor };
+    if (BLOCK.test(text)) return { type: "chute_bloqueado", label: "Chute bloqueado", side: actor };
+    return { type: "chute", label: "Finalização", side: actor };
+  }
+  if (/escanteio/.test(text)) {
+    let side = explicit("escanteio");
+    if (!side) {
+      // "Fulano manda para escanteio": quem mandou é da defesa, se foi o único citado
+      const def = before(/(desvia|manda|mandar|afasta|tira|corta|joga|coloca|espalma|da um tapa)[a-z ]{0,20}(para|pela linha de fundo e)? ?escanteio|cede o escanteio|concede/);
+      side = def && field && def === field.who && ms.filter((x) => !x.who.gk).length === 1 ? opp(def.side) : actor;
+    }
+    return { type: "escanteio", label: "Escanteio", side };
+  }
+  if (/impedi/.test(text)) return { type: "impedimento", label: "Impedimento", side: actor };
+  if (/\blateral\b/.test(text) && /(cobra|cobranca|cobrar|arremess|marca|sai pela|pela lateral|lateral (para|a favor)|cobrado)/.test(text)) {
+    let side = explicit("lateral");
+    if (!side) side = /sai pela lateral|pela lateral|marca lateral|marca o lateral|nao consegue|erra|perde/.test(text) && !/cobra/.test(text) ? opp(actor) : actor;
+    return { type: "lateral", label: attack ? "Lateral no ataque" : "Lateral", side };
+  }
+  if (/falta/.test(text)) {
+    let side = explicit("falta");
+    if (!side) side = COMMIT.test(text) ? opp(actor) : actor; // quem comete a falta é citado primeiro; a falta é para o outro time
+    return { type: "falta", label: /perigos|perto da area|entrada da area|na area|intermediaria|frontal/.test(text) ? "Falta perigosa" : "Falta", side };
+  }
+  if (/perigo|chance|quase|cruz|grande area|dentro da area|na area|contra-ataque|contra ataque|cara a cara|livre/.test(all)
+    || (title && title === title.toUpperCase() && /[A-Z]/.test(title))) return { type: "perigo", label: "Jogada perigosa", side: actor };
+  if (/pressao|pressiona|posse|campo de ataque|toca a bola|troca passes/.test(all)) return { type: "lance", label: /pressao|pressiona/.test(all) ? "Pressão" : "Posse de bola", side: actor };
+  return { type: "lance", label: "Lance", side: actor };
+}
+const GE_SKIP = /cart[aã]o|^gol|substitui|resumo|intervalo|fim de jogo/i;
+/** Lances, escalações e times da página do jogo no ge. */
+export function parseGe(html: string, homeName: string, awayName: string): { plays: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null } } {
+  const raw = (jsonAfter(html, "plays: Array.from(") as GeRawPlay[] | null) ?? [];
+  const squads = jsonAfter(html, '"squads":') as { homeTeam?: GeSquad; awayTeam?: GeSquad } | null;
+  // o mandante do ge é o mesmo da ESPN? (confere pelo nome; se trocado, inverte)
+  const geHome = (html.match(/"homeTeam":\s*\{\s*"@type":\s*"SportsTeam",\s*"name":\s*"([^"]+)"/)?.[1]) ?? homeName;
+  const swap = normPt(geHome).slice(0, 5) !== normPt(homeName).slice(0, 5) && normPt(geHome).slice(0, 5) === normPt(awayName).slice(0, 5);
+  const sideOfGe = (s: "home" | "away") => (swap ? (s === "home" ? "away" : "home") : s);
+  const people: Who[] = [];
+  const lineups: { home: Lineup | null; away: Lineup | null } = { home: null, away: null };
+  for (const [key, s] of [["homeTeam", "home"], ["awayTeam", "away"]] as const) {
+    const sq = squads?.[key]; if (!sq) continue;
+    const side = sideOfGe(s);
+    const toP = (a: GeAthlete): Player => ({ n: a.shirtNumber ?? null, name: a.popularName || a.name || "?", pos: gePos(a.position?.initials) });
+    for (const a of [...(sq.lineUp ?? []), ...(sq.bench ?? [])]) if (a.popularName || a.name) people.push({ name: a.popularName || a.name!, side, gk: a.position?.initials === "GOL" });
+    if (sq.lineUp?.length) lineups[side] = { team: side === "home" ? homeName : awayName, formation: sq.formation ?? null, starters: sq.lineUp.map(toP), bench: (sq.bench ?? []).map(toP), src: "ge" };
+  }
+  const words = (n: string) => [normPt(n), ...(/gr[eê]mio/i.test(n) ? ["gremio", "gremista", "tricolor", "imortal"] : [])];
+  const teams = { home: words(homeName), away: words(awayName) };
+  const slugSide = new Map<string, "home" | "away">();
+  for (const [s, n] of [["home", homeName], ["away", awayName]] as const) slugSide.set(normPt(n).replace(/[^a-z0-9]+/g, "-"), s);
+  const plays: MatchEvent[] = [];
+  raw.forEach((p, i) => {
+    const type = p.playType?.id ?? "";
+    if (type !== "NORMAL" && type !== "VAR" && type !== "IMPORTANT" && GE_SKIP.test(p.playType?.label ?? type)) return;
+    if (/SUMMARY|CARD|GOAL|GOL|SUBST/.test(type)) return;
+    const text = (p.body?.blocks ?? []).map((b) => b.text ?? "").join(" ").replace(/\s+/g, " ").trim();
+    const title = (p.title ?? "").trim();
+    if (!text) return;
+    if (/^(come[cç]a|recome[cç]a|termina|fim d|final d|apita|bola rolando)/i.test(text) || /^apita o [aá]rbitro|^fim de/i.test(title)) return;
+    const c = geClock(p.moment, p.period?.id ?? p.period?.abbreviation ?? "", raw.length - i);
+    if (!c) return;
+    const slug = p.details?.team?.slug ?? "";
+    const geTeam = slugSide.get(slug) ?? [...slugSide].find(([k]) => k.startsWith(slug.slice(0, 5)) && slug)?.[1] ?? null;
+    const ath = normPt(p.details?.athlete?.popularName ?? p.details?.athlete?.name ?? "");
+    const gk = !!ath && people.some((x) => x.gk && (ath.includes(normPt(x.name)) || normPt(x.name).includes(ath.split(" ")[0])));
+    const cl = classifyGe(text, title, type, people, teams, geTeam, gk);
+    const other = (title && !/^lance$/i.test(title) ? `${title.replace(/A{3,}/g, "A")}: ` : "") + (text.length > 260 ? text.slice(0, 257) + "…" : text);
+    plays.push({ min: c.min, side: cl.side, type: cl.type, label: cl.label, player: "", other, k: c.k, g: 1 });
+  });
+  plays.sort((a, b) => (a.k ?? 0) - (b.k ?? 0));
+  return { plays, lineups };
+}
+/** Data do jogo no formato do endereço do ge (DD-MM-AAAA, horário de Brasília). */
+export function geDate(kickoff: string): string {
+  const d = new Date(Date.parse(kickoff) - 3 * 3600_000);
+  return `${String(d.getUTCDate()).padStart(2, "0")}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${d.getUTCFullYear()}`;
+}
+export const GE_COMP: Record<string, string> = {
+  "Brasileirão": "futebol/brasileirao-serie-a", "Copa do Brasil": "futebol/copa-do-brasil", "Libertadores": "futebol/libertadores",
+  "Sul-Americana": "futebol/copa-sul-americana", "Gauchão": "rs/futebol/campeonato-gaucho",
+};
+const geSlug = (n: string) => normPt(n).replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+/** Acha o endereço do jogo no ge: link na página do Grêmio no ge (com a data do jogo) ou montado pelo campeonato e times. */
+export function geUrlFromTeamPage(html: string, kickoff: string): string | null {
+  const date = geDate(kickoff);
+  const re = new RegExp(`https://ge\\.globo\\.com/[a-z0-9/-]*/jogo/${date}/[a-z0-9-]*gremio[a-z0-9-]*\\.ghtml`, "g");
+  return html.match(re)?.[0] ?? null;
+}
+async function geFetch(url: string): Promise<{ status: number; html: string }> {
+  const r = await fetch(url, { headers: { "user-agent": UA, accept: "text/html" }, signal: AbortSignal.timeout(12000) });
+  return { status: r.status, html: r.ok ? await r.text() : "" };
+}
+const GE_EVERY = 20_000;
+/** Lê (no máximo a cada 20 s) o lance a lance do ge para o jogo; devolve null se não for hora de ler. */
+export async function liveGe(m: LiveMatch, prev: GeInfo | undefined, now: Date): Promise<{ info: GeInfo; plays: MatchEvent[]; lineups: { home: Lineup | null; away: Lineup | null } } | null> {
+  if (prev?.at && now.getTime() - Date.parse(prev.at) < GE_EVERY) return null;
+  let url = prev?.url ?? null;
+  if (!url) {
+    if (prev?.tried && now.getTime() - Date.parse(prev.tried) < 5 * 60_000) return null;
+    try { url = geUrlFromTeamPage((await geFetch("https://ge.globo.com/rs/futebol/times/gremio/")).html, m.kickoff_at); } catch { /* tenta montar */ }
+    if (!url && GE_COMP[m.competition]) {
+      const guess = `https://ge.globo.com/${GE_COMP[m.competition]}/jogo/${geDate(m.kickoff_at)}/${geSlug(m.home_team)}-${geSlug(m.away_team)}.ghtml`;
+      try { if ((await geFetch(guess)).status === 200) url = guess; } catch { /* sem ge */ }
+    }
+    if (!url) return { info: { url: null, at: null, tried: now.toISOString() }, plays: [], lineups: { home: null, away: null } };
+  }
+  const r = await geFetch(url);
+  if (r.status !== 200) return { info: { url: null, at: null, tried: now.toISOString() }, plays: [], lineups: { home: null, away: null } };
+  const g = parseGe(r.html, m.home_team, m.away_team);
+  return { info: { url, at: now.toISOString(), n: g.plays.length }, ...g };
 }
 
 type FdMatch = {
@@ -890,7 +1127,7 @@ const isGremio = (name: string) => /gr[eê]mio/i.test(name);
 export const APP_URL = "https://borgesvagnervbs-ux.github.io/APP-GREMIO";
 
 /** Situação atual de um jogo a partir do resumo da ESPN. */
-export function liveFromSummary(s: EspnSummary, now = new Date()) {
+export function liveFromSummary(s: EspnSummary, now = new Date(), ge?: { info?: GeInfo; plays: MatchEvent[]; lineups?: { home: Lineup | null; away: Lineup | null } }) {
   const c = s.header?.competitions?.[0];
   const status = espnStatus(c?.status?.type);
   const played = status === "FINISHED" || status === "IN_PLAY" || status === "PAUSED";
@@ -898,7 +1135,9 @@ export function liveFromSummary(s: EspnSummary, now = new Date()) {
     const v = Number(c?.competitors?.find((x) => x.homeAway === side)?.score);
     return played && Number.isFinite(v) ? v : null;
   };
-  const det = summaryToDetails(s);
+  const det = summaryToDetails(s, ge?.plays);
+  if (ge?.lineups) for (const side of ["home", "away"] as const) if (!det.lineups[side] && ge.lineups[side]) det.lineups[side] = ge.lineups[side];
+  if (ge?.info) det.ge = ge.info;
   const clock = status === "PAUSED" ? "Intervalo" : status === "FINISHED" ? "Encerrado" : status === "IN_PLAY" ? (c?.status?.displayClock ?? null) : null;
   det.live = { clock, period: c?.status?.period ?? null, state: c?.status?.type?.state ?? null, done: status === "FINISHED", at: now.toISOString() };
   return { status, home_goals: score("home"), away_goals: score("away"), details: det };
@@ -914,10 +1153,11 @@ export function matchAlerts(m: LiveMatch, cur: { status: string; home_goals: num
   const add = (k: string, title: string, body: string) => out.push({ key: `m${m.id}:${k}`, kind: "jogo", match_id: m.id, title, body, url });
   const d = cur.details, ev = d.events ?? [];
   const mine = d.lineups?.[g];
-  if (mine?.starters?.length) {
+  const started = ["IN_PLAY", "PAUSED", "FINISHED"].includes(cur.status);
+  // escalação lida do ge com o jogo já começado não vira aviso (chegaria atrasada)
+  if (mine?.starters?.length && !(mine.src === "ge" && started)) {
     add("escalacao", "Escalação do Grêmio confirmada", `${mine.formation ? mine.formation + ": " : ""}${mine.starters.map((p) => p.name.split(" ").slice(-1)[0]).join(", ")}`);
   }
-  const started = ["IN_PLAY", "PAUSED", "FINISHED"].includes(cur.status);
   if (started || ev.some((e) => e.type === "inicio")) add("inicio", "Começou o jogo!", `${jogo} · ${m.competition}`);
   if (cur.status === "PAUSED" || ev.some((e) => e.type === "intervalo")) add("intervalo", "Fim do 1º tempo", placar);
   if (ev.some((e) => e.type === "segundo_tempo")) add("segundo_tempo", "Começou o 2º tempo", placar);
@@ -962,7 +1202,17 @@ export async function runLive(env: Env, now = new Date()): Promise<Record<string
   for (const m of todo) {
     try {
       const s = await getJson<EspnSummary>(`${ESPN}/${leagueOf[m.competition]}/summary?event=${m.id}`, { "user-agent": UA, accept: "application/json" }, 20000);
-      const cur = liveFromSummary(s, now);
+      // lance a lance do ge (a cada ~20 s); nas outras vezes, repete os lances e escalações já guardados
+      let ge: Parameters<typeof liveFromSummary>[2];
+      try {
+        const g = isGremio(m.home_team) || isGremio(m.away_team) ? await liveGe(m, m.details?.ge, now) : null;
+        ge = g ?? { info: m.details?.ge, plays: (m.details?.events ?? []).filter((e) => e.g), lineups: m.details?.lineups };
+        if (g) rep[`ge${m.id}`] = g.info.url ? `${g.plays.length} lances` : "sem página no ge";
+      } catch (e) {
+        rep[`ge${m.id}`] = "ERRO: " + (e as Error).message;
+        ge = { info: m.details?.ge, plays: (m.details?.events ?? []).filter((x) => x.g), lineups: m.details?.lineups };
+      }
+      const cur = liveFromSummary(s, now, ge);
       await D.patch("matches", `id=eq.${m.id}`, { ...cur, details_at: now.toISOString(), updated_at: now.toISOString() });
       const list = matchAlerts(m, cur);
       // primeira vez que o modo ao vivo vê um jogo já começado: guarda os avisos como "já enviados" (não dispara tudo de uma vez)
