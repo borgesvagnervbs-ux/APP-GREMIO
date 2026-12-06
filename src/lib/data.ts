@@ -22,9 +22,12 @@ export type Match = {
 };
 export type LiveInfo = { clock: string | null; period: number | null; state: string | null; done: boolean; at: string };
 export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
-/** Lances (narração da ESPN): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos e paradas por lesão. */
-export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada";
-export type MatchEvent = { min: string; side: "home" | "away" | null; type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType | PlayType; player: string; other?: string | null };
+/** Lances (narração da ESPN ou lance a lance do ge): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos,
+ * paradas por lesão, laterais, faltas, jogadas perigosas, VAR e outros lances. */
+export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada"
+  | "chute" | "lateral" | "falta" | "perigo" | "var" | "lance";
+/** label: nome do lance vindo do ge (ex.: "Lateral no ataque"); g: lance do ge. */
+export type MatchEvent = { min: string; side: "home" | "away" | null; type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType | PlayType; player: string; other?: string | null; label?: string; g?: 1 };
 export type Player = { n: string | null; name: string; pos: string; in?: string | null; out?: string | null; goals?: number; card?: "amarelo" | "vermelho" | null };
 export type Lineup = { team: string; formation: string | null; starters: Player[]; bench: Player[] };
 export type TeamStats = Partial<Record<"possessionPct" | "totalShots" | "shotsOnTarget" | "wonCorners" | "foulsCommitted" | "yellowCards" | "redCards" | "offsides" | "saves" | "accuratePasses" | "totalPasses", number>>;

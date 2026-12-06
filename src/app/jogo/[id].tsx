@@ -20,6 +20,8 @@ const PLAY_TXT: Partial<Record<MatchEvent["type"], [string, string]>> = {
   chute_gol: ["Chute no gol", "🧤"], chute_fora: ["Chute para fora", "↗"], chute_bloqueado: ["Chute bloqueado", "🛡"],
   trave: ["Bola na trave!", "🥅"], cruzamento: ["Cruzamento perigoso", "↪"], escanteio: ["Escanteio", "⚑"],
   impedimento: ["Impedimento", "⊘"], parada: ["Jogo parado", "✚"],
+  chute: ["Finalização", "◎"], lateral: ["Lateral", "⇥"], falta: ["Falta", "✋"], perigo: ["Jogada perigosa", "⚡"],
+  var: ["VAR", "▣"], lance: ["Lance", "•"],
 };
 // cores pedidas pelo torcedor só para estes símbolos: cartões e setas de substituição
 const YELLOW = "#facc15", RED = "#dc2626", GREEN = "#16a34a";
@@ -133,7 +135,7 @@ export default function Jogo() {
           <LineupCard l={d!.lineups.home} name={m.home_team} />
           <LineupCard l={d!.lineups.away} name={m.away_team} />
         </> : null}
-        <Text style={{ color: t.muted, fontSize: 11, marginTop: 8 }}>Dados: ESPN e football-data.org.</Text>
+        <Text style={{ color: t.muted, fontSize: 11, marginTop: 8 }}>Dados: ESPN, ge (lance a lance) e football-data.org.</Text>
       </ScrollView>
     </View>
   );
@@ -176,9 +178,9 @@ function EventRow({ e, team }: { e: MatchEvent; team: string }) {
   if (play) return (
     <View style={[s.row, { gap: 10, paddingVertical: 6, alignItems: "flex-start" }]}>
       {time(t.muted)}
-      {slot(<Text style={{ color: e.type === "escanteio" ? t.blue : t.fg, fontSize: 15 }}>{play[1]}</Text>)}
+      {slot(<Text style={{ color: e.type === "escanteio" || e.type === "perigo" ? t.blue : t.fg, fontSize: 15 }}>{play[1]}</Text>)}
       <View style={{ flex: 1 }}>
-        <Text style={{ color: t.fg, fontWeight: "600", fontSize: 14 }}>{play[0]} <Text style={{ color: teamColor, fontWeight: "800" }}>· {team}</Text></Text>
+        <Text style={{ color: t.fg, fontWeight: e.type === "lance" ? "500" : "600", fontSize: 14 }}>{e.label ?? play[0]}{team ? <Text style={{ color: teamColor, fontWeight: "800" }}>{" · " + team}</Text> : null}</Text>
         {e.player || e.other ? <Text style={{ color: t.muted, fontSize: 12 }}>{[e.type === "cruzamento" ? "" : e.player, e.other].filter(Boolean).join(" · ")}</Text> : null}
       </View>
     </View>);
