@@ -476,13 +476,15 @@ export function espnMatchRow(ev: EspnEvent, competition: string) {
 export type MatchEvent = { min: string; side: "home" | "away" | null;
   type: "gol" | "penalti" | "contra" | "amarelo" | "vermelho" | "sub" | "penalti_perdido" | PeriodType | PlayType; player: string; other?: string | null;
   /** Lances do ge: nome do lance (ex.: "Lateral no ataque") e ordem no tempo de jogo. */
-  label?: string; k?: number; g?: 1 };
+  label?: string; k?: number; g?: 1;
+  /** Marco criado pela situação do jogo (a ESPN não mandou). */
+  auto?: 1 };
 /** Lances do jogo (narração da ESPN ou lance a lance do ge): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos,
  * paradas por lesão, laterais, faltas, jogadas perigosas, VAR e outros lances. */
 export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada"
   | "chute" | "lateral" | "falta" | "perigo" | "var" | "lance";
 /** Marcos do jogo (sem jogador): início, intervalo, 2º tempo, fim do tempo normal, prorrogação e pênaltis. */
-export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
+export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis" | "fim_jogo";
 /** Situação do jogo ao vivo, gravada pelo modo "ao vivo" (a cada minuto durante o jogo). */
 export type LiveInfo = { clock: string | null; period: number | null; state: string | null; done: boolean; at: string };
 export type Player = { n: string | null; name: string; pos: string; in?: string | null; out?: string | null; goals?: number; card?: "amarelo" | "vermelho" | null };
@@ -1138,9 +1140,38 @@ export function liveFromSummary(s: EspnSummary, now = new Date(), ge?: { info?: 
   const det = summaryToDetails(s, ge?.plays);
   if (ge?.lineups) for (const side of ["home", "away"] as const) if (!det.lineups[side] && ge.lineups[side]) det.lineups[side] = ge.lineups[side];
   if (ge?.info) det.ge = ge.info;
+  addPeriodMarks(det.events, status, c?.status?.period ?? null);
   const clock = status === "PAUSED" ? "Intervalo" : status === "FINISHED" ? "Encerrado" : status === "IN_PLAY" ? (c?.status?.displayClock ?? null) : null;
   det.live = { clock, period: c?.status?.period ?? null, state: c?.status?.type?.state ?? null, done: status === "FINISHED", at: now.toISOString() };
   return { status, home_goals: score("home"), away_goals: score("away"), details: det };
+}
+
+/** 1º tempo ("45'+2'" ainda é 1º tempo) ou 2º tempo pelo minuto mostrado. */
+function halfOf(min: string): 1 | 2 | null {
+  const m = min.match(/^(\d+)'(\+)?/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n <= 45 ? 1 : 2;
+}
+/** Marcos que faltam (início, fim do 1º tempo, início do 2º, fim de jogo), pela situação do jogo na ESPN:
+ * em vários campeonatos a ESPN não manda esses marcos na lista de lances. */
+export function addPeriodMarks(ev: MatchEvent[], status: string, period: number | null) {
+  const has = (t: MatchEvent["type"]) => ev.some((e) => e.type === t);
+  const started = ["IN_PLAY", "PAUSED", "FINISHED"].includes(status);
+  if (!started) return;
+  if (!has("inicio")) ev.unshift({ min: "1'", side: null, type: "inicio", player: "" });
+  const second = (period ?? 0) >= 2 || (status === "FINISHED" && ev.some((e) => halfOf(e.min) === 2));
+  if (status === "PAUSED" || second) {
+    // fim do 1º tempo: logo depois do último lance do 1º tempo
+    let at = ev.length;
+    if (second) { const i = ev.findIndex((e) => e.type !== "inicio" && halfOf(e.min) === 2); at = i < 0 ? ev.length : i; }
+    if (!has("intervalo")) ev.splice(at, 0, { min: "45'", side: null, type: "intervalo", player: "" });
+    if (second && !has("segundo_tempo")) {
+      const j = ev.findIndex((e) => e.type === "intervalo");
+      ev.splice(j + 1, 0, { min: "46'", side: null, type: "segundo_tempo", player: "", auto: 1 });
+    }
+  }
+  if (status === "FINISHED" && !has("fim_jogo")) ev.push({ min: "", side: null, type: "fim_jogo", player: "" });
 }
 
 /** Avisos do jogo a partir da situação atual. Cada aviso tem uma chave única: repetir não gera aviso duplicado. */
@@ -1160,7 +1191,10 @@ export function matchAlerts(m: LiveMatch, cur: { status: string; home_goals: num
   }
   if (started || ev.some((e) => e.type === "inicio")) add("inicio", "Começou o jogo!", `${jogo} · ${m.competition}`);
   if (cur.status === "PAUSED" || ev.some((e) => e.type === "intervalo")) add("intervalo", "Fim do 1º tempo", placar);
-  if (ev.some((e) => e.type === "segundo_tempo")) add("segundo_tempo", "Começou o 2º tempo", placar);
+  // 2º tempo: só avisa no começo dele (não manda o aviso atrasado se o marco só apareceu no fim do jogo)
+  const clockMin = parseInt(d.live?.clock ?? "", 10);
+  const st2 = ev.find((e) => e.type === "segundo_tempo");
+  if (st2 && (!st2.auto || (cur.status === "IN_PLAY" && (isNaN(clockMin) || clockMin <= 60)))) add("segundo_tempo", "Começou o 2º tempo", placar);
   const seen = new Map<string, number>();
   for (const e of ev) {
     if (!["gol", "penalti", "contra", "amarelo", "vermelho"].includes(e.type) || !e.side) continue;

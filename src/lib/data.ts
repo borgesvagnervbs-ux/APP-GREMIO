@@ -21,7 +21,7 @@ export type Match = {
   live?: LiveInfo | null;
 };
 export type LiveInfo = { clock: string | null; period: number | null; state: string | null; done: boolean; at: string };
-export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis";
+export type PeriodType = "inicio" | "intervalo" | "segundo_tempo" | "fim_tempo" | "prorrogacao" | "penaltis" | "fim_jogo";
 /** Lances (narração da ESPN ou lance a lance do ge): chutes, bola na trave, cruzamentos perigosos, escanteios, impedimentos,
  * paradas por lesão, laterais, faltas, jogadas perigosas, VAR e outros lances. */
 export type PlayType = "chute_gol" | "chute_fora" | "chute_bloqueado" | "trave" | "cruzamento" | "escanteio" | "impedimento" | "parada"

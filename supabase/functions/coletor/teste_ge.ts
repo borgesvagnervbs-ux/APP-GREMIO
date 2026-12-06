@@ -72,8 +72,24 @@ const espn = { header: { competitions: [{ competitors: [{ homeAway: "home", scor
   keyEvents: [{ type: { text: "Yellow Card", type: "yellow-card" }, clock: { value: 670, displayValue: "12'" }, period: { number: 1 }, team: { id: "6273", displayName: "Grêmio" }, participants: [{ athlete: { displayName: "Carlos Vinícius" } }] }] };
 const cur = liveFromSummary(espn as never, new Date("2026-12-06T19:30:00Z"), { info: { url: "u", at: "x" }, plays: g.plays, lineups: g.lineups });
 const order = cur.details.events.map((e) => e.min);
-assert.deepEqual(order.slice(0, 6), ["2'", "3'", "3'", "7'", "7'", "12'"], order.join(","));
+assert.deepEqual(order.slice(0, 7), ["1'", "2'", "3'", "3'", "7'", "7'", "12'"], order.join(","));
+assert.equal(cur.details.events[0].type, "inicio", "começou o jogo (a ESPN não mandou o marco)");
 assert.equal(cur.details.lineups.home!.starters.length, 9, "escalação do ge quando a ESPN não tem");
 assert.equal(cur.details.ge!.url, "u");
 assert.equal(summaryToDetails(espn as never).events.length, 1, "sem ge: só o cartão");
 console.log("OK: lance a lance do ge");
+
+// marcos do jogo quando a ESPN não manda: início, fim do 1º tempo, início do 2º e fim de jogo
+{
+  const { addPeriodMarks } = await import("./index.ts");
+  const ev = [{ min: "4'", side: "home", type: "amarelo", player: "A" }, { min: "45'+2'", side: null, type: "lance", player: "" },
+    { min: "50'", side: "away", type: "escanteio", player: "" }] as never[];
+  const a = structuredClone(ev).slice(0, 2); addPeriodMarks(a, "PAUSED", 1);
+  assert.deepEqual(a.map((e: { type: string }) => e.type), ["inicio", "amarelo", "lance", "intervalo"]);
+  const b = structuredClone(ev); addPeriodMarks(b, "IN_PLAY", 2);
+  assert.deepEqual(b.map((e: { type: string }) => e.type), ["inicio", "amarelo", "lance", "intervalo", "segundo_tempo", "escanteio"]);
+  const c = structuredClone(b); addPeriodMarks(c, "FINISHED", 2);
+  assert.deepEqual(c.map((e: { type: string }) => e.type), ["inicio", "amarelo", "lance", "intervalo", "segundo_tempo", "escanteio", "fim_jogo"]);
+  const d = structuredClone(ev); addPeriodMarks(d, "TIMED", null); assert.equal(d.length, 3);
+  console.log("OK: marcos do jogo");
+}

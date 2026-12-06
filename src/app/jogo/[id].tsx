@@ -13,7 +13,7 @@ import { useTheme } from "../../lib/theme";
 const GOALS: MatchEvent["type"][] = ["gol", "penalti", "contra"];
 const PERIOD_TXT: Partial<Record<MatchEvent["type"], string>> = {
   inicio: "Começou o jogo", intervalo: "Fim do 1º tempo", segundo_tempo: "Começou o 2º tempo",
-  fim_tempo: "Fim do tempo normal", prorrogacao: "Começou a prorrogação", penaltis: "Disputa de pênaltis",
+  fim_tempo: "Fim do tempo normal", prorrogacao: "Começou a prorrogação", penaltis: "Disputa de pênaltis", fim_jogo: "Fim de jogo",
 };
 /** Lances: nome do lance e ícone (sem vermelho). */
 const PLAY_TXT: Partial<Record<MatchEvent["type"], [string, string]>> = {
