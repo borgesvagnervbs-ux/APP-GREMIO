@@ -794,6 +794,9 @@ export function classifyGe(textIn: string, title: string, playType: string, peop
   const attack = /campo de ataque|no ataque|perto da area|entrada da area|na area|intermediaria/.test(text);
   if (playType === "VAR" || /\bvar\b/.test(all)) return { type: "var", label: "VAR", side: explicit("(escanteio|lateral|falta|penalti|var|revis|monitor)") };
   if (/\btrave|travessao|no poste/.test(text)) return { type: "trave", label: "Bola na trave!", side: actor };
+  if (/penalti|penalidade/.test(all) && !/defende o penalti|perde o penalti|desperdica/.test(text))
+    return { type: "perigo", label: /assinala|marca|marcou|e penalti|pede/.test(all) ? "Pênalti marcado" : "Pênalti", side: explicit("(penalti|penalidade)") ?? actor };
+  if (/atendimento|sangramento|machuc|lesao|sente dores|sente a coxa|cai no gramado/.test(text)) return { type: "parada", label: "Jogo parado", side: actor };
   if (SHOT.test(text)) {
     if (SAVE.test(all)) return { type: "chute_gol", label: "Chute no gol", side: actor };
     if (WIDE.test(text)) return { type: "chute_fora", label: "Chute para fora", side: actor };

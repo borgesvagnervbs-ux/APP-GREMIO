@@ -26,6 +26,10 @@ const plays = [
   P("06:23", "Arias cobra lateral com velocidade e Evangelista desvia de cabeça dentro da área. O goleiro Weverton fica com a bola."),
   P("02:45", "Barboza aciona Arthur no campo de ataque, mas exagera na força e a bola sai pela lateral."),
   P("01:31", "Palmeiras troca passes no campo de defesa."),
+  P("02:20", "Marlon toca para Carlos Vinícius no meio do campo, mas o atacante do Grêmio não consegue controlar a bola. Na sequência, o árbitro marca lateral para o Palmeiras."),
+  P("22:51", "Árbitro assinala pênalti para o Palmeiras após toque de mão de Wallace dentro da área.", { title: "É PÊNALTI" }),
+  P("28:50", "Flaco López apresenta um sangramento na cabeça depois de uma dividida com Kannemann e recebe atendimento médico no gramado.", { playType: { id: "IMPORTANT", label: "Lance importante" } }),
+  P("23:00", "", { title: "Aos 23 min do 1º tempo - revisão do VAR", playType: { id: "IMPORTANT", label: "Lance importante" } }),
   P("00:11", "Começa o jogo em Brasília.", { title: "Apita o árbitro" }),
   P("", "Tudo pronto!", { period: { id: "PRE_JOGO", abbreviation: "Pré-jogo" } }),
   P("47:10", "Dodi cruza da direita e Carlos Vinícius cabeceia por cima do gol.", { period: { id: "SEGUNDO_TEMPO" } }),
@@ -39,9 +43,11 @@ const g = parseGe(html, "Grêmio", "Palmeiras");
 const show = g.plays.map((p) => `${p.min} ${p.label} ${p.side ?? "-"}`);
 console.log(show.join("\n"));
 const by = (min: string) => g.plays.find((p) => p.min === min)!;
-assert.equal(g.plays.length, 12, "sem resumo, cartão, início e pré-jogo");
-assert.equal(by("3'").type, "lateral"); assert.equal(by("3'").side, "home", "bola saiu pela lateral: lateral do Grêmio");
-assert.equal(by("3'").label, "Lateral no ataque");
+assert.equal(g.plays.length, 15, "sem resumo, cartão, início, vídeo sem texto e pré-jogo");
+const lat = g.plays.filter((p) => p.min === "3'" && p.type === "lateral"); assert.deepEqual(lat.map((p) => p.side), ["away", "home"], "lateral para o Palmeiras (dito no texto)");
+assert.equal(by("23'").label, "Pênalti marcado"); assert.equal(by("23'").side, "away");
+assert.equal(by("29'").type, "parada"); assert.equal(by("29'").side, "away");
+assert.equal(lat[1].label, "Lateral no ataque", "bola saiu pela lateral no ataque do Palmeiras: lateral do Grêmio");
 assert.equal(by("2'").side, "away", "Palmeiras troca passes");
 assert.equal(g.plays.find((p) => p.min === "7'" && p.type === "lateral")!.side, "away"); assert.equal(by("7'").side, "away", "Arias cobra lateral: Palmeiras");
 const def = g.plays.find((p) => p.type === "chute_gol")!;
@@ -66,7 +72,7 @@ const espn = { header: { competitions: [{ competitors: [{ homeAway: "home", scor
   keyEvents: [{ type: { text: "Yellow Card", type: "yellow-card" }, clock: { value: 670, displayValue: "12'" }, period: { number: 1 }, team: { id: "6273", displayName: "Grêmio" }, participants: [{ athlete: { displayName: "Carlos Vinícius" } }] }] };
 const cur = liveFromSummary(espn as never, new Date("2026-12-06T19:30:00Z"), { info: { url: "u", at: "x" }, plays: g.plays, lineups: g.lineups });
 const order = cur.details.events.map((e) => e.min);
-assert.deepEqual(order.slice(0, 5), ["2'", "3'", "7'", "7'", "12'"], order.join(","));
+assert.deepEqual(order.slice(0, 6), ["2'", "3'", "3'", "7'", "7'", "12'"], order.join(","));
 assert.equal(cur.details.lineups.home!.starters.length, 9, "escalação do ge quando a ESPN não tem");
 assert.equal(cur.details.ge!.url, "u");
 assert.equal(summaryToDetails(espn as never).events.length, 1, "sem ge: só o cartão");
