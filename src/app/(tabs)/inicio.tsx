@@ -3,12 +3,13 @@ import { Pressable, Text, View } from "react-native";
 import { HeaderActions, Scroll } from "../../components/screen";
 import { CompLogo, Empty, Header, ItemCard, LiveBanner, Loading, MatchCard, s, Section, StandingsTable, useLoad } from "../../components/ui";
 import { useState } from "react";
-import { getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, within24h, latestPerSource, nearKickoff, nextMatch, type Item, type Match, type Standing } from "../../lib/data";
+import { DrawBanner } from "../../components/sorteio";
+import { getDraws, getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, within24h, latestPerSource, nearKickoff, nextMatch, drawIsNear, type Draw, type Item, type Match, type Standing } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
 
-type Home = { news: Item[]; videos: Item[]; lives: Item[]; matches: Match[]; table: Standing[] };
+type Home = { news: Item[]; videos: Item[]; lives: Item[]; matches: Match[]; table: Standing[]; draws: Draw[] };
 
 /** Se uma parte falhar, as outras continuam aparecendo. */
 async function safe<T>(p: Promise<T>, fallback: T, errs: string[]): Promise<T> {
@@ -26,13 +27,13 @@ export default function Inicio() {
     const errs: string[] = [];
     // A notícia mais recente do Grêmio em cada um dos 5 sites, e o vídeo mais recente em cada um dos 5 canais
     // (vídeo só vale como sugestão por 24 horas; depois disso sai do Início, mesmo sendo o mais recente do canal).
-    const [news, videos, lives, matches, table] = await Promise.all([
+    const [news, videos, lives, matches, table, draws] = await Promise.all([
       safe(getNews(sites, 400), [], errs), safe(getVideos(channels, 400), [], errs), safe(getLives(channels), [], errs),
-      safe(getMatches(), [], errs), safe(getStandings(), [], errs)]);
+      safe(getMatches(), [], errs), safe(getStandings(), [], errs), getDraws()]);
     if (errs.length === 5) throw new Error(errs[0]);
-    setFast(nearKickoff(nextMatch(matches)));
-    return { news: latestPerSource(news), videos: latestPerSource(videos.filter((v) => within24h(v))), lives, matches, table };
-  }, [sites.join(), channels.join()], { news: [], videos: [], lives: [], matches: [], table: [] }, fast ? 30_000 : 5 * 60_000);
+    setFast(nearKickoff(nextMatch(matches)) || draws.some((d) => drawIsNear(d)));
+    return { news: latestPerSource(news), videos: latestPerSource(videos.filter((v) => within24h(v))), lives, matches, table, draws };
+  }, [sites.join(), channels.join()], { news: [], videos: [], lives: [], matches: [], table: [], draws: [] }, fast ? 30_000 : 5 * 60_000);
 
   const live = data.lives.find((l) => l.live_status === "live") ?? data.lives[0];
   const next = nextMatch(data.matches);
@@ -68,6 +69,7 @@ export default function Inicio() {
       {loading && first ? <Loading /> : error && first ? <Loading error={error} onRetry={reload} /> :
         <Scroll refreshing={refreshing} onRefresh={reload}>
           {live ? <LiveBanner item={live} src={byId[live.source_id]} onPress={() => router.navigate({ pathname: "/videos", params: { aba: "lives" } })} /> : null}
+          {data.draws.map((d) => <DrawBanner key={d.id} d={d} />)}
           {next ? <><Section title={isLiveMatch(next) ? "Jogo ao vivo" : "Próximo jogo"} /><MatchCard m={next} highlight onPress={() => router.push(`/jogo/${next.id}`)} /></> : null}
           {table()}
 
