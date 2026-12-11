@@ -935,6 +935,8 @@ export function fdExtras(list: FdMatch[]): Map<string, { round: string | null; r
 export function crestKey(url: string): string | null {
   const espn = url.match(/espncdn\.com\/.*teamlogos\/soccer\/\d+\/(\d+)\.png/i);
   if (espn) return `espn-${espn[1]}.png`;
+  const liga = url.match(/espncdn\.com\/.*leaguelogos\/soccer\/\d+\/(\d+)\.png/i);
+  if (liga) return `espn-liga-${liga[1]}.png`;
   const fd = url.match(/crests\.football-data\.org\/(\w+)\.(png|svg)/i);
   if (fd) return `fd-${fd[1]}.${fd[2].toLowerCase()}`;
   return null;
@@ -1135,24 +1137,36 @@ export function espnStandingRows(competition: string, st: EspnStandings) {
   }
   return rows;
 }
+/** Logos de campeonato que o app mostra pelo endereço guardado no Storage (ESPN não abre no celular). */
+export const LEAGUE_LOGOS = ["https://a.espncdn.com/i/leaguelogos/soccer/500/58.png"]; // Libertadores
+/** Mesma classificação devolvida para dois anos (a ESPN repete a temporada atual): guarda só uma vez. */
+export const standingsSig = (rows: { grp?: unknown; team?: unknown }[]) => rows.map((r) => `${r.grp}:${r.team}`).sort().join("|");
 async function collectOtherStandings(env: Env, rep: Report, now: Date) {
-  const y = now.getUTCFullYear();
   const espnH = { "user-agent": UA, accept: "application/json" };
+  await mirrorCrests(env, rep, LEAGUE_LOGOS).catch(() => null);
   for (const lg of ESPN_LEAGUES.filter((l) => ["Gauchão", "Libertadores", "Sul-Americana"].includes(l.name))) {
-    try {
-      // a ESPN às vezes guarda o campeonato do ano Y como "temporada Y-1" (caso do Gauchão)
-      let st = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y}`, espnH);
-      if (!st.children?.length) {
-        const prev = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y - 1}`, espnH);
-        if (prev.children?.some((c) => (c.name ?? "").includes(String(y)))) st = prev;
-      }
-      const rows = espnStandingRows(lg.name, st).map((r) => ({ ...r, season: standingsSeason(st, y) }));
-      if (!rows.some((r) => r.is_gremio)) continue; // o Grêmio não jogou esse campeonato neste ano
-      applyMirror(rows, ["crest"], await mirrorCrests(env, rep, rows.map((r) => r.crest as string | null)));
-      await db(env).del("standings_groups", `competition=eq.${encodeURIComponent(lg.name)}`);
-      await db(env).upsert("standings_groups", rows, "competition,grp,position");
-      rep.jogos += `, ${lg.name}: ${rows.length} times`;
-    } catch (e) { rep.avisos.push(`Classificação ${lg.name}: ${(e as Error).message}`); }
+    // do ano mais novo para o mais antigo: em dezembro já entram os grupos do ano seguinte (ex.: Gauchão 2027)
+    const seen = new Set<string>();
+    for (const y of [...seasonsToFetch(now)].reverse()) {
+      try {
+        // a ESPN às vezes guarda o campeonato do ano Y como "temporada Y-1" (caso do Gauchão)
+        let st = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y}`, espnH);
+        if (!st.children?.length) {
+          const prev = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y - 1}`, espnH);
+          if (prev.children?.some((c) => (c.name ?? "").includes(String(y)))) st = prev;
+        }
+        const season = standingsSeason(st, y);
+        const rows = espnStandingRows(lg.name, st).map((r) => ({ ...r, season }));
+        if (!rows.some((r) => r.is_gremio)) continue; // o Grêmio não joga esse campeonato nesse ano
+        const sig = standingsSig(rows);
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        applyMirror(rows, ["crest"], await mirrorCrests(env, rep, rows.map((r) => r.crest as string | null)));
+        await db(env).del("standings_groups", `competition=eq.${encodeURIComponent(lg.name)}&season=eq.${season}`);
+        await db(env).upsert("standings_groups", rows, "competition,season,grp,position");
+        rep.jogos += `, ${lg.name} ${season}: ${rows.length} times`;
+      } catch (e) { rep.avisos.push(`Classificação ${lg.name} ${y}: ${(e as Error).message}`); }
+    }
   }
 }
 

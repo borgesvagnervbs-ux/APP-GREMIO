@@ -6,7 +6,7 @@ import { Pressable, Text, View } from "react-native";
 import { HeaderActions, Scroll } from "../../components/screen";
 import { DrawPanel } from "../../components/sorteio";
 import { Chips, CompChips, CompLogo, Empty, Header, Loading, MatchCard, s, Section, StandingsTable, useLoad, WhereButtons } from "../../components/ui";
-import { competitionsIn, defaultSeason, drawIsNear, filterMatches, FINISHED, getDraws, getMatches, getStandings, isGremio, record, SEASON_PLAN, seasonOf, seasonsIn, standingSeason, ties, viewsFor,
+import { competitionsIn, defaultSeason, FORMAT_NOTES, drawIsNear, filterMatches, FINISHED, getDraws, getMatches, getStandings, isGremio, record, SEASON_PLAN, seasonOf, seasonsIn, standingSeason, ties, viewsFor,
   type CompView, type Draw, type Match, type Standing, type Tie, type Where } from "../../lib/data";
 import { useTheme } from "../../lib/theme";
 
@@ -105,6 +105,7 @@ export default function Jogos() {
       {/* primeiro a fase mais longe que o Grêmio chegou (final, semi, quartas...), depois os grupos, com o do Grêmio primeiro */}
       {comp !== "Brasileirão" ? playoffs() : null}
       {comp !== "Brasileirão" && rows.length ? <Section title={comp === "Gauchão" ? "Fase de classificação" : "Fase de grupos"} note={me?.grp ? `grupo do Grêmio primeiro` : undefined} /> : null}
+      {rows.length && FORMAT_NOTES[year]?.[comp] ? <Text style={{ color: t.muted, fontSize: 12, marginBottom: 4 }}>{FORMAT_NOTES[year][comp]}</Text> : null}
       {rows.length ? groups.map((g) => <View key={g} style={{ gap: 6 }}>
         {g ? <Text style={[s.h3, { color: t.fg, marginTop: 6 }]}>{g}</Text> : null}
         <StandingsTable rows={rows.filter((r) => (r.grp ?? "") === g)} zones={comp === "Brasileirão"} />

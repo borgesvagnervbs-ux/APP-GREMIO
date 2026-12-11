@@ -203,10 +203,13 @@ export function record(list: Match[]) {
 
 // ---------- campeonatos ----------
 /** Logos oficiais, guardadas dentro do app (assets/ligas) para aparecerem sempre, mesmo sem acesso ao site de origem. */
-export const COMPETITIONS: { name: string; short: string; logo: number | null }[] = [
+/** Logo guardada no app (require) ou, se não houver arquivo, endereço da cópia no Storage do Supabase (feita pelo coletor). */
+export type Logo = number | { uri: string };
+const STORAGE_LOGO = (k: string) => ({ uri: `https://wdvsktovaklouzsfrwno.supabase.co/storage/v1/object/public/escudos/${k}` });
+export const COMPETITIONS: { name: string; short: string; logo: Logo | null }[] = [
   { name: "Brasileirão", short: "Brasileirão", logo: require("../../assets/ligas/brasileirao.png") },
   { name: "Copa do Brasil", short: "Copa do Brasil", logo: require("../../assets/ligas/copa-do-brasil.png") },
-  { name: "Libertadores", short: "Libertadores", logo: null },
+  { name: "Libertadores", short: "Libertadores", logo: STORAGE_LOGO("espn-liga-58.png") },
   { name: "Sul-Americana", short: "Sul-Americana", logo: require("../../assets/ligas/sul-americana.png") },
   { name: "Gauchão", short: "Gauchão", logo: require("../../assets/ligas/gauchao.png") },
 ];
@@ -382,6 +385,12 @@ export const SEASON_PLAN: Record<number, Record<string, string>> = {
     "Brasileirão": "A CBF ainda não divulgou a tabela do Brasileirão 2027. Assim que sair, os jogos aparecem aqui e você recebe uma notificação.",
     "Copa do Brasil": "Os clubes que jogam a Libertadores entram mais tarde na Copa do Brasil. Os confrontos do Grêmio em 2027 aparecem aqui assim que a CBF divulgar.",
     "Libertadores": "Grêmio na fase de grupos (vice da Copa do Brasil 2026). Sorteio dos grupos em 17/03/2027.",
+  },
+};
+/** Como funciona a 1ª fase do campeonato (aparece embaixo da tabela de grupos). */
+export const FORMAT_NOTES: Record<number, Record<string, string>> = {
+  2027: {
+    "Gauchão": "1ª fase com cruzamento: cada time enfrenta os 6 do outro grupo (o Grêmio, do Grupo A, joga contra os do Grupo B). Os 4 melhores de cada grupo vão às quartas (1º x 4º e 2º x 3º do mesmo grupo).",
   },
 };
 /** Temporadas com jogos ou sorteio, da mais nova para a mais antiga. */

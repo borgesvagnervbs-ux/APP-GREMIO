@@ -4,7 +4,7 @@ import { HeaderActions, Scroll } from "../../components/screen";
 import { CompLogo, Empty, Header, ItemCard, LiveBanner, Loading, MatchCard, s, Section, StandingsTable, useLoad } from "../../components/ui";
 import { useState } from "react";
 import { DrawBanner } from "../../components/sorteio";
-import { getDraws, getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, within24h, latestPerSource, nearKickoff, nextMatch, drawIsNear, type Draw, type Item, type Match, type Standing } from "../../lib/data";
+import { getDraws, getLives, getMatches, getNews, getStandings, getVideos, isLiveMatch, within24h, latestPerSource, nearKickoff, nextMatch, drawIsNear, seasonOf, standingSeason, type Draw, type Item, type Match, type Standing } from "../../lib/data";
 import { useSession } from "../../lib/session";
 import { useSources } from "../../lib/sources";
 import { useTheme } from "../../lib/theme";
@@ -42,7 +42,7 @@ export default function Inicio() {
   /** Tabela do campeonato do próximo jogo: no Brasileirão, 2 times acima e 2 abaixo do Grêmio; nos outros, o grupo do Grêmio. */
   const table = () => {
     if (!next) return null;
-    const rows = data.table.filter((r) => r.competition === next.competition);
+    const rows = data.table.filter((r) => r.competition === next.competition && standingSeason(r) === seasonOf(next.kickoff_at));
     const me = rows.find((r) => r.is_gremio);
     if (!me) return null;
     const br = next.competition === "Brasileirão";
@@ -57,7 +57,7 @@ export default function Inicio() {
         {!br && me.grp ? <Text style={{ color: t.muted, fontSize: 12 }}>{me.grp}</Text> : null}
       </View>
       <StandingsTable rows={list} zones={br} total={br ? rows.length : undefined} />
-      <Pressable onPress={() => router.navigate("/jogos")} style={{ paddingVertical: 10, alignItems: "center" }}>
+      <Pressable onPress={() => router.navigate({ pathname: "/jogos", params: { comp: next.competition, temporada: String(seasonOf(next.kickoff_at)) } })} style={{ paddingVertical: 10, alignItems: "center" }}>
         <Text style={{ color: t.blue, fontWeight: "600" }}>Ver tabela completa</Text>
       </Pressable>
     </>;

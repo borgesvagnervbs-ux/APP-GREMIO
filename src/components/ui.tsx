@@ -5,7 +5,7 @@ import * as WebBrowser from "expo-web-browser";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Image as RNImage, Platform, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { ago, brZone, cityPt, dateTime, notePt, duration, compLogo, localCrest, sourceIcon, ytId, FINISHED, isLiveMatch, until, views, type Item, type Match, type Source, type Standing, type Where } from "../lib/data";
+import { ago, brZone, cityPt, dateTime, notePt, duration, compLogo, localCrest, sourceIcon, ytId, FINISHED, isLiveMatch, until, views, type Item, type Logo, type Match, type Source, type Standing, type Where } from "../lib/data";
 import { BRAND, CREST_URL, SHADES, useTheme, type Theme } from "../lib/theme";
 
 export const DISPLAY = Platform.select({ web: "'Barlow Condensed','Arial Narrow',system-ui,sans-serif", default: undefined });
@@ -77,7 +77,7 @@ export function Header({ title, subtitle, right, children }: { title: string; su
   );
 }
 
-export function Chips<T extends string>({ options, value, onChange, padded = true }: { options: { id: T; label: string; icon?: number | null }[]; value: T; onChange: (v: T) => void; padded?: boolean }) {
+export function Chips<T extends string>({ options, value, onChange, padded = true }: { options: { id: T; label: string; icon?: Logo | null }[]; value: T; onChange: (v: T) => void; padded?: boolean }) {
   const t = useTheme();
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={[padded ? s.wrapH : null, { gap: 8, paddingBottom: padded ? 4 : 0 }]}>
