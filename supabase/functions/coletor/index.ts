@@ -977,20 +977,68 @@ function applyMirror<T extends Record<string, unknown>>(rows: T[], fields: strin
   for (const r of rows) for (const f of fields) { const u = r[f] as string | null; if (u && m.has(u)) (r as Record<string, unknown>)[f] = m.get(u); }
 }
 
+// ----- temporadas -----
+/** Temporada de um jogo: o ano no horário de Brasília. */
+export const seasonOf = (iso: string) => new Date(Date.parse(iso) - 3 * 3600_000).getUTCFullYear();
+/** Temporadas procuradas na fonte: a do ano e, de outubro em diante, também a seguinte (tabelas novas saem no fim do ano). */
+export function seasonsToFetch(now: Date): number[] {
+  const y = now.getUTCFullYear();
+  return now.getUTCMonth() >= 9 ? [y, y + 1] : [y];
+}
+/** Jogos futuros que estavam no banco e sumiram da fonte (remarcados com outro código, ou cancelados). */
+export function staleMatchIds(before: { id: number; kickoff_at: string }[], now: { id: number }[], at: Date): number[] {
+  const have = new Set(now.map((r) => r.id));
+  const from = at.getTime() - 2 * 86400_000;
+  return before.filter((b) => !have.has(b.id) && Date.parse(b.kickoff_at) > from).map((b) => b.id);
+}
+const fmtBr = (iso: string, o: Intl.DateTimeFormatOptions) => new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", ...o });
+/** Aviso quando sai a tabela de um campeonato do ano (ou chega um lote de jogos novos, ex.: fase de grupos). */
+export function newTableAlerts(before: { id: number; competition: string; kickoff_at: string }[],
+  rows: { id: number; competition: string; kickoff_at: string; home_team: string; away_team: string }[], now: Date): Alert[] {
+  if (!before.length) return []; // banco vazio (primeira coleta): nada é "novidade"
+  const old = new Set(before.map((b) => b.id));
+  const had = new Set(before.map((b) => `${b.competition}|${seasonOf(b.kickoff_at)}`));
+  const fresh = new Map<string, typeof rows>();
+  for (const r of rows) {
+    if (old.has(r.id) || Date.parse(r.kickoff_at) < now.getTime()) continue;
+    const k = `${r.competition}|${seasonOf(r.kickoff_at)}`;
+    fresh.set(k, [...(fresh.get(k) ?? []), r]);
+  }
+  const out: Alert[] = [];
+  for (const [k, list] of fresh) {
+    const first = !had.has(k);
+    if (!first && list.length < 3) continue; // 1 ou 2 jogos novos = rodada marcada, sem aviso
+    const [comp, season] = k.split("|");
+    list.sort((a, b) => a.kickoff_at.localeCompare(b.kickoff_at));
+    const m = list[0];
+    const when = `${fmtBr(m.kickoff_at, { weekday: "short" }).replace(".", "")} ${fmtBr(m.kickoff_at, { day: "2-digit", month: "2-digit" })} às ${fmtBr(m.kickoff_at, { hour: "2-digit", minute: "2-digit" })}`;
+    out.push({ key: `tabela:${comp}:${season}:${m.kickoff_at.slice(0, 10)}`, kind: "jogo",
+      title: first ? `Saiu a tabela do ${comp} ${season}` : `Novos jogos do Grêmio no ${comp} ${season}`,
+      body: `${list.length} jogo${list.length > 1 ? "s" : ""} do Grêmio marcado${list.length > 1 ? "s" : ""}. ${first ? "Estreia" : "Primeiro"}: ${m.home_team} x ${m.away_team}, ${when}.`,
+      url: `${APP_URL}/jogos?comp=${encodeURIComponent(comp)}&temporada=${season}` });
+  }
+  return out;
+}
+
 async function collectMatches(env: Env, rep: Report, now: Date) {
   const espnH = { "user-agent": UA, accept: "application/json" };
   // 3a. calendário e resultados da temporada, por campeonato
   const rows: ReturnType<typeof espnMatchRow>[] = [];
   const season = now.getUTCFullYear();
+  // a partir de outubro também procura a temporada seguinte: as tabelas do ano novo (Gauchão, Brasileirão,
+  // Libertadores...) entram no app assim que a fonte publica, sem precisar mexer em nada
   for (const lg of ESPN_LEAGUES) {
-    for (const extra of ["", "&fixture=true"]) {
-      try {
-        const r = await getJson<{ events?: EspnEvent[] }>(`${ESPN}/${lg.slug}/teams/${ESPN_TEAM_ID}/schedule?season=${season}${extra}`, espnH);
-        for (const ev of r.events ?? []) if (ev.competitions?.[0]?.competitors?.length === 2) rows.push(espnMatchRow(ev, lg.name));
-      } catch (e) { rep.avisos.push(`Jogos ${lg.name}: ${(e as Error).message}`); }
+    for (const y of seasonsToFetch(now)) {
+      for (const extra of ["", "&fixture=true"]) {
+        try {
+          const r = await getJson<{ events?: EspnEvent[] }>(`${ESPN}/${lg.slug}/teams/${ESPN_TEAM_ID}/schedule?season=${y}${extra}`, espnH);
+          for (const ev of r.events ?? []) if (ev.competitions?.[0]?.competitors?.length === 2) rows.push(espnMatchRow(ev, lg.name));
+        } catch (e) { rep.avisos.push(`Jogos ${lg.name} ${y}: ${(e as Error).message}`); }
+      }
     }
   }
   const unique = [...new Map(rows.map((r) => [r.id, r])).values()];
+  const before = await db(env).select<{ id: number; competition: string; kickoff_at: string }>("matches", "select=id,competition,kickoff_at");
 
   // 3b. rodada e árbitro (football-data), quando disponível
   if (env.FOOTBALL_DATA_KEY) {
@@ -1008,8 +1056,14 @@ async function collectMatches(env: Env, rep: Report, now: Date) {
   if (!unique.length) { rep.jogos = "nenhum jogo encontrado"; return; }
   applyMirror(unique, ["home_logo", "away_logo"], await mirrorCrests(env, rep, unique.flatMap((r) => [r.home_logo, r.away_logo])));
   await db(env).upsert("matches", unique);
-  await db(env).del("matches", `id=not.in.(${unique.map((r) => r.id).join(",")})`); // tira jogos que não existem mais na fonte
+  // tira jogos futuros que sumiram da fonte (remarcados com outro código); os já jogados ficam guardados para sempre
+  // (na virada do ano a fonte deixa de mandar a temporada anterior, e os resultados não podem sumir do app)
+  const gone = staleMatchIds(before, unique, now);
+  if (gone.length) await db(env).del("matches", `id=in.(${gone.join(",")})&status=not.in.(FINISHED,AWARDED)`);
   rep.jogos = `${unique.length} jogos`;
+  // tabela nova (ex.: saiu a tabela do Gauchão 2027): avisa quem quer notificações de jogos
+  const novas = newTableAlerts(before, unique, now);
+  if (novas.length) { await db(env).insertIgnore("alerts", novas); rep.jogos += `, ${novas.length} tabela(s) nova(s)`; }
 
   // 3c. resumo dos jogos encerrados (até 20 por vez, para não abusar do site)
   const leagueOf = Object.fromEntries(ESPN_LEAGUES.map((l) => [l.name, l.slug]));
@@ -1035,9 +1089,10 @@ async function collectMatches(env: Env, rep: Report, now: Date) {
 async function collectStandings(env: Env, rep: Report, now: Date) {
   if (env.FOOTBALL_DATA_KEY) {
     try {
-      const st = await getJson<{ standings: { type: string; table: FdRow[] }[] }>("https://api.football-data.org/v4/competitions/BSA/standings", { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
+      const st = await getJson<{ season?: { startDate?: string }; standings: { type: string; table: FdRow[] }[] }>("https://api.football-data.org/v4/competitions/BSA/standings", { "X-Auth-Token": env.FOOTBALL_DATA_KEY });
       const total = st.standings.find((s) => s.type === "TOTAL")?.table ?? [];
-      const srows = total.map(standingRow);
+      const year = Number(st.season?.startDate?.slice(0, 4)) || now.getUTCFullYear();
+      const srows = total.map((r) => ({ ...standingRow(r), season: year }));
       applyMirror(srows, ["crest"], await mirrorCrests(env, rep, srows.map((r) => r.crest)));
       await db(env).upsert("standings", srows, "position");
       rep.avisos.push(`Tabela oficial: ${total.length} times`);
@@ -1050,7 +1105,12 @@ async function collectStandings(env: Env, rep: Report, now: Date) {
 // 3e. classificação dos outros campeonatos com grupos/tabela (ESPN): Gauchão, Libertadores, Sul-Americana
 const ESPN_STANDINGS = "https://site.api.espn.com/apis/v2/sports/soccer";
 type EspnStandEntry = { team: { id?: string; displayName?: string; logos?: { href: string }[] }; stats: { name: string; value?: number }[] };
-type EspnStandings = { children?: { name?: string; standings?: { entries?: EspnStandEntry[] } }[] };
+type EspnStandings = { children?: { name?: string; standings?: { entries?: EspnStandEntry[] } }[]; seasons?: { year?: number }[] };
+/** Ano da classificação: o que aparece no nome dos grupos (ex.: "2027 Campeonato Gaucho"), senão o ano pedido. */
+export function standingsSeason(st: EspnStandings, asked: number): number {
+  for (const c of st.children ?? []) { const m = (c.name ?? "").match(/\b(20\d\d)\b/); if (m) return Number(m[1]); }
+  return asked;
+}
 export function groupPt(name: string): string {
   const g = name.match(/group\s+([A-Z0-9]+)/i);
   return g ? `Grupo ${g[1].toUpperCase()}` : "";
@@ -1086,7 +1146,7 @@ async function collectOtherStandings(env: Env, rep: Report, now: Date) {
         const prev = await getJson<EspnStandings>(`${ESPN_STANDINGS}/${lg.slug}/standings?season=${y - 1}`, espnH);
         if (prev.children?.some((c) => (c.name ?? "").includes(String(y)))) st = prev;
       }
-      const rows = espnStandingRows(lg.name, st);
+      const rows = espnStandingRows(lg.name, st).map((r) => ({ ...r, season: standingsSeason(st, y) }));
       if (!rows.some((r) => r.is_gremio)) continue; // o Grêmio não jogou esse campeonato neste ano
       applyMirror(rows, ["crest"], await mirrorCrests(env, rep, rows.map((r) => r.crest as string | null)));
       await db(env).del("standings_groups", `competition=eq.${encodeURIComponent(lg.name)}`);
@@ -1221,6 +1281,8 @@ export async function runLive(env: Env, now = new Date()): Promise<Record<string
     `select=id,competition,home_team,away_team,kickoff_at,status,home_goals,away_goals,details&kickoff_at=gte.${from}&kickoff_at=lte.${to}`);
   const todo = rows.filter((m) => !["POSTPONED", "CANCELLED"].includes(m.status) && !(m.status === "FINISHED" && m.details?.live?.done));
   const rep: Record<string, unknown> = { jogos: todo.map((m) => m.id) };
+  // sorteio da Libertadores: no dia, grupos e linha do tempo atualizados a cada minuto
+  try { rep.sorteio = await collectDraws(env, now, "aovivo"); } catch (e) { rep.sorteio = "ERRO: " + (e as Error).message; }
   // tabela do Brasileirão ao vivo: atualiza enquanto houver jogo da rodada em andamento (do Grêmio ou não)
   let lt: Awaited<ReturnType<typeof updateLiveTable>> | null = null;
   try {
@@ -1456,6 +1518,224 @@ export function tableNotes(m: LiveMatch, cur: { status: string; home_goals: numb
       text: `Fim de jogo: ${res}, o Grêmio fica com ${now.pts} pontos, em ${ord(now.pos)}${z}${others ? ", com outros jogos da rodada ainda em andamento" : ""}.`, state: now });
   }
   return out;
+}
+
+// ---------- 5c. Sorteio dos grupos (Libertadores) ----------
+// A tabela "draws" guarda cada sorteio: data, potes, grupos montados, linha do tempo e lives sugeridas.
+// Os potes e os grupos vêm da Wikipédia em inglês (atualizada em poucos minutos durante o sorteio), lida 1 vez por hora
+// e, no dia do sorteio (de 3 h antes a 5 h depois), a cada minuto pelo modo ao vivo. Cada time novo num grupo vira um
+// momento na linha do tempo; o Grêmio sorteado e o grupo do Grêmio completo viram notificação.
+export type DrawTeam = { name: string; country: string | null; pot?: number | null; note?: string | null };
+export type DrawPot = { pot: number; teams: DrawTeam[] };
+export type DrawEvent = { at: string; kind: "inicio" | "time" | "grupo_gremio" | "fim" | "potes" | "horario"; text: string; team?: string; grp?: string; pot?: number | null; gremio?: boolean };
+export type DrawLive = { id: string; title: string; channel: string; status: "live" | "upcoming"; starts_at?: string | null; thumb?: string | null };
+export type Draw = {
+  id: string; competition: string; season: number; stage: string; title: string; draw_at: string | null; draw_at_confirmed: boolean; place: string | null;
+  status: "previsto" | "ao_vivo" | "encerrado"; pots_status: "projecao" | "oficial"; pots: DrawPot[]; groups: Record<string, DrawTeam[]>;
+  events: DrawEvent[]; lives: DrawLive[]; lives_at: string | null; source: string | null; source_url: string | null; auto: boolean;
+};
+export type WikiDraw = { pots: DrawPot[] | null; groups: Record<string, DrawTeam[]> | null; when: { at: string; confirmed: boolean } | null };
+
+const teamKey = (n: string) => normPt(n).replace(/[^a-z0-9]/g, "");
+/** Times escritos como {{fbaicon|BRA}} [[SE Palmeiras|Palmeiras]] (ou com a bandeira depois do nome). */
+export function wikiTeams(text: string): DrawTeam[] {
+  const out: DrawTeam[] = [];
+  const re = /\{\{\s*(?:fbaicon|flagicon|fbicon)\s*\|\s*([A-Z]{3})[^}]*\}\}\s*\[\[([^\]|]+)(?:\|([^\]]+))?\]\]|\[\[([^\]|]+)(?:\|([^\]]+))?\]\]\s*\{\{\s*(?:fbaicon|flagicon|fbicon)\s*\|\s*([A-Z]{3})[^}]*\}\}/g;
+  for (const m of text.matchAll(re)) {
+    const name = (m[3] ?? m[2] ?? m[5] ?? m[4] ?? "").trim();
+    if (name && !out.some((t) => teamKey(t.name) === teamKey(name))) out.push({ name, country: m[1] ?? m[6] ?? null });
+  }
+  return out;
+}
+/** Tabela com colunas "Pot 1..4" ou "Group A..H" e uma lista de times em cada coluna. */
+function wikiColumns(text: string, head: RegExp): string[][] {
+  const out: string[][] = [];
+  for (const m of text.matchAll(new RegExp(head.source, "g"))) {
+    const end = text.indexOf("\n|}", m.index);
+    const cols = text.slice(m.index, end < 0 ? undefined : end).split(/\{\{\s*unbulleted list/i).slice(1);
+    if (cols.length) out.push(cols);
+  }
+  return out;
+}
+/** Potes da fase de grupos: a primeira tabela com 4 potes cheios (as das fases prévias têm 2 potes). */
+export function parseWikiPots(text: string): DrawPot[] | null {
+  for (const cols of wikiColumns(text, /!\s*Pot 1\b/)) {
+    if (cols.length < 4) continue;
+    const pots = cols.slice(0, 4).map((c, i) => ({ pot: i + 1, teams: wikiTeams(c).map((t) => ({ ...t, pot: i + 1 })) }));
+    if (pots.every((p) => p.teams.length >= 4)) return pots;
+  }
+  return null;
+}
+const GROUPS = "ABCDEFGH".split("");
+/** Grupos sorteados: modelo de tabelas ("|Group A=" com name_XXX) ou seções "===Group A===" ou tabela "Group A..H". */
+export function parseWikiGroups(text: string): Record<string, DrawTeam[]> | null {
+  const out: Record<string, DrawTeam[]> = {};
+  const parts = text.split(/\|\s*Group ([A-H])\s*=|^===\s*Group ([A-H])\s*===\s*$/m);
+  for (let i = 1; i < parts.length; i += 3) {
+    const g = parts[i] ?? parts[i + 1];
+    let body = parts[i + 2] ?? "";
+    if (!g) continue;
+    const names = [...body.matchAll(/\|\s*name_[A-Za-z0-9]+\s*=\s*([^\n]+)/g)].map((m) => m[1]).join("\n");
+    if (names) body = names;
+    else { const cut = body.search(/\{\{\s*(Football box|#invoke)/i); if (cut >= 0) body = body.slice(0, cut); }
+    const teams = wikiTeams(body);
+    if (teams.length) out[g] = [...(out[g] ?? []), ...teams.filter((t) => !(out[g] ?? []).some((x) => teamKey(x.name) === teamKey(t.name)))].slice(0, 4);
+  }
+  if (!Object.keys(out).length) {
+    const cols = wikiColumns(text, /!\s*Group A\b/)[0];
+    cols?.slice(0, 8).forEach((c, i) => { const t = wikiTeams(c); if (t.length) out[GROUPS[i]] = t.slice(0, 4); });
+  }
+  return Object.keys(out).length ? out : null;
+}
+const MONTHS_EN = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+/** "The draw for the group stage will be held on 17 March 2027, 20:00 PYT (UTC−3)" → horário em UTC. */
+export function parseDrawWhen(text: string): { at: string; confirmed: boolean } | null {
+  const m = text.match(/draw for the group stage (?:will be|was|is) (?:held|made|scheduled) (?:on )?(\d{1,2}) ([A-Za-z]+) (\d{4})(?:,?\s*(?:at )?(\d{1,2}):(\d{2}))?(?:[^(\n]{0,60}\(\[\[UTC[−-]0?(\d)(?::00)?)?/i);
+  if (!m) return null;
+  const mon = MONTHS_EN.indexOf(m[2].toLowerCase());
+  if (mon < 0) return null;
+  const off = m[6] ? Number(m[6]) : 3; // Paraguai e Brasília: UTC−3
+  const hasTime = m[4] != null;
+  const at = new Date(Date.UTC(Number(m[3]), mon, Number(m[1]), (hasTime ? Number(m[4]) : 20) + off, hasTime ? Number(m[5]) : 0));
+  return { at: at.toISOString(), confirmed: hasTime };
+}
+export function parseWikiDraw(pages: string[]): WikiDraw {
+  let pots: DrawPot[] | null = null, groups: Record<string, DrawTeam[]> | null = null, when: WikiDraw["when"] = null;
+  for (const p of pages) { pots ??= parseWikiPots(p); when ??= parseDrawWhen(p); }
+  // o modelo das tabelas (1º) é o mais rápido a ser preenchido; depois a página da fase de grupos e a principal
+  for (const p of pages) { const g = parseWikiGroups(p); if (g && (!groups || count(g) > count(groups))) groups = g; }
+  return { pots, groups, when };
+}
+const count = (g: Record<string, DrawTeam[]>) => Object.values(g).reduce((n, l) => n + l.length, 0);
+
+const dayBr = (iso: string) => fmtBr(iso, { year: "numeric", month: "2-digit", day: "2-digit" });
+const hourBr = (iso: string) => fmtBr(iso, { hour: "2-digit", minute: "2-digit" });
+/** Junta o que veio da fonte com o que já estava guardado: devolve o que mudar no banco e os avisos. */
+export function drawStep(d: Draw, w: WikiDraw, now: Date): { patch: Partial<Draw>; alerts: Alert[] } {
+  const patch: Partial<Draw> = {}, alerts: Alert[] = [];
+  const events = [...d.events];
+  const at = now.toISOString();
+  const url = `${APP_URL}/jogos?comp=${encodeURIComponent(d.competition)}&temporada=${d.season}`;
+  const alert = (k: string, title: string, body: string) => alerts.push({ key: `sorteio:${d.id}:${k}`, kind: "jogo", title, body, url });
+  // horário do sorteio
+  if (w.when && (w.when.at !== d.draw_at || w.when.confirmed !== d.draw_at_confirmed) && (w.when.confirmed || !d.draw_at_confirmed)) {
+    patch.draw_at = w.when.at; patch.draw_at_confirmed = w.when.confirmed;
+    if (w.when.confirmed && !d.draw_at_confirmed) events.push({ at, kind: "horario", text: `Conmebol confirmou o sorteio para ${dayBr(w.when.at)}, às ${hourBr(w.when.at)} (Brasília).` });
+  }
+  const drawAt = patch.draw_at ?? d.draw_at;
+  // potes
+  let pots = d.pots;
+  if (w.pots && JSON.stringify(w.pots) !== JSON.stringify(d.pots)) {
+    pots = w.pots; patch.pots = w.pots;
+    const g = w.pots.find((p) => p.teams.some((t) => isGremio(t.name)));
+    if (d.pots_status !== "oficial") {
+      patch.pots_status = "oficial";
+      events.push({ at, kind: "potes", text: `Potes definidos pelo ranking da Conmebol${g ? `: o Grêmio está no Pote ${g.pot}` : ""}.`, pot: g?.pot ?? null, gremio: !!g });
+      alert("potes", `Potes do sorteio da ${d.competition} definidos`, g ? `O Grêmio está no Pote ${g.pot}. Veja quem pode cair no grupo.` : "Veja os potes no app.");
+    }
+  }
+  const potOf = (n: string) => pots.find((p) => p.teams.some((t) => teamKey(t.name) === teamKey(n)))?.pot ?? null;
+  const countryOf = (n: string) => pots.flatMap((p) => p.teams).find((t) => teamKey(t.name) === teamKey(n))?.country ?? null;
+  const t0 = drawAt ? Date.parse(drawAt) : null;
+  // grupos (só a partir de 2 h antes do horário: antes disso seria palpite, não sorteio)
+  let groups = d.groups;
+  if (w.groups && t0 != null && now.getTime() >= t0 - 2 * 3600_000 && count(w.groups) >= count(d.groups)) {
+    const next: Record<string, DrawTeam[]> = {};
+    for (const g of GROUPS) if (w.groups[g]?.length) next[g] = w.groups[g].map((t) => ({ name: t.name, country: t.country ?? countryOf(t.name), pot: potOf(t.name) }))
+      .sort((a, b) => (a.pot ?? 9) - (b.pot ?? 9));
+    if (JSON.stringify(next) !== JSON.stringify(d.groups)) {
+      // cada time que apareceu agora num grupo vira um momento da linha do tempo, na ordem dos potes
+      const was = new Set(Object.entries(d.groups).flatMap(([g, l]) => l.map((t) => g + teamKey(t.name))));
+      const added = Object.entries(next).flatMap(([g, l]) => l.filter((t) => !was.has(g + teamKey(t.name))).map((t) => ({ g, t })))
+        .sort((a, b) => (a.t.pot ?? 9) - (b.t.pot ?? 9) || a.g.localeCompare(b.g));
+      if (added.length && d.status === "previsto" && !events.some((e) => e.kind === "inicio")) events.push({ at, kind: "inicio", text: `Começou o sorteio dos grupos da ${d.competition} ${d.season}.` });
+      for (const { g, t } of added) {
+        const gre = isGremio(t.name);
+        events.push({ at, kind: "time", grp: g, team: t.name, pot: t.pot ?? null, gremio: gre,
+          text: gre ? `GRÊMIO NO GRUPO ${g}!` : `${t.name}${t.pot ? ` (Pote ${t.pot})` : ""} vai para o Grupo ${g}.` });
+        if (gre) alert("gremio", `Grêmio no Grupo ${g} da ${d.competition}`, next[g].length > 1 ? `Até agora: ${next[g].map((x) => x.name).join(", ")}.` : "Acompanhe o resto do sorteio ao vivo no app.");
+      }
+      const gg = Object.entries(next).find(([, l]) => l.some((t) => isGremio(t.name)));
+      if (gg && gg[1].length >= 4 && !events.some((e) => e.kind === "grupo_gremio")) {
+        const rivals = gg[1].filter((t) => !isGremio(t.name)).map((t) => t.name);
+        events.push({ at, kind: "grupo_gremio", grp: gg[0], gremio: true, text: `Grupo ${gg[0]} completo: Grêmio, ${rivals.join(", ")}.` });
+        alert("grupo-gremio", `Grupo ${gg[0]} definido`, `Os rivais do Grêmio: ${rivals.join(", ")}.`);
+      }
+      groups = next; patch.groups = next;
+    }
+  }
+  // situação
+  let status = d.status;
+  if (status === "previsto" && t0 != null && (now.getTime() >= t0 || count(groups) > 0)) {
+    status = "ao_vivo";
+    if (!events.some((e) => e.kind === "inicio")) events.push({ at, kind: "inicio", text: `Começou o sorteio dos grupos da ${d.competition} ${d.season}.` });
+  }
+  if (status === "ao_vivo" && (count(groups) >= 32 || (t0 != null && now.getTime() > t0 + 5 * 3600_000))) {
+    status = "encerrado";
+    events.push({ at, kind: "fim", text: count(groups) >= 32 ? "Fim do sorteio: os 8 grupos estão definidos." : "Sorteio encerrado." });
+  }
+  if (status !== d.status) patch.status = status;
+  // avisos de horário: no dia (a partir das 9h) e 10 min antes
+  if (t0 != null && d.status !== "encerrado") {
+    const left = t0 - now.getTime();
+    if (left > 10 * 60_000 && dayBr(drawAt!) === dayBr(at) && Number(fmtBr(at, { hour: "2-digit", hour12: false })) >= 9)
+      alert("hoje", `Hoje tem sorteio da ${d.competition}`, `${d.draw_at_confirmed || patch.draw_at_confirmed ? `Às ${hourBr(drawAt!)}` : "À noite"}. Veja os potes, onde assistir e os grupos montando ao vivo no app.`);
+    if (left <= 10 * 60_000 && left > -60 * 60_000) alert("inicio", `Vai começar o sorteio da ${d.competition}`, "Assista ao vivo e veja os grupos sendo montados no app.");
+  }
+  if (events.length !== d.events.length) patch.events = events;
+  return { patch, alerts };
+}
+
+const WIKI = "https://en.wikipedia.org/w/api.php?action=parse&prop=wikitext&format=json&formatversion=2&page=";
+const WIKI_UA = { "user-agent": "G360App/1.0 (https://borgesvagnervbs-ux.github.io/APP-GREMIO)", accept: "application/json" };
+async function wikiText(page: string): Promise<string> {
+  try { return (await getJson<{ parse?: { wikitext?: string } }>(WIKI + encodeURIComponent(page), WIKI_UA, 12000)).parse?.wikitext ?? ""; }
+  catch { return ""; }
+}
+export function drawPages(d: Pick<Draw, "competition" | "season">): string[] {
+  const c = d.competition === "Sul-Americana" ? "Copa_Sudamericana" : "Copa_Libertadores";
+  return [`Template:${d.season}_${c}_group_tables`, `${d.season}_${c}_group_stage`, `${d.season}_${c}`];
+}
+/** Lives sobre o sorteio no YouTube (busca custa 100 da cota: no máximo a cada 20 min, só no dia). */
+async function drawLives(env: Env, d: Draw, now: Date): Promise<DrawLive[] | null> {
+  if (!env.YOUTUBE_API_KEY) return null;
+  if (d.lives_at && now.getTime() - Date.parse(d.lives_at) < 20 * 60_000) return null;
+  const types = d.draw_at && now.getTime() < Date.parse(d.draw_at) ? ["upcoming", "live"] : ["live"];
+  const out: DrawLive[] = [];
+  for (const type of types) {
+    const r = await getJson<{ items?: { id: { videoId?: string }; snippet?: { title?: string; channelTitle?: string; thumbnails?: Record<string, { url: string }> } }[] }>(
+      `${YT}/search?part=snippet&type=video&eventType=${type}&maxResults=8&regionCode=BR&relevanceLanguage=pt&q=${encodeURIComponent(`sorteio ${d.competition} ${d.season}`)}&key=${env.YOUTUBE_API_KEY}`);
+    for (const it of r.items ?? []) {
+      const title = decodeEntities(it.snippet?.title ?? "");
+      if (!it.id.videoId || !/sorteio|sorteo|draw/i.test(title) || !/libertadores|sul-?americana|sudamericana|conmebol/i.test(title)) continue;
+      if (!out.some((x) => x.id === it.id.videoId))
+        out.push({ id: it.id.videoId, title, channel: decodeEntities(it.snippet?.channelTitle ?? ""), status: type as DrawLive["status"], thumb: it.snippet?.thumbnails?.medium?.url ?? null });
+    }
+  }
+  return out.slice(0, 8);
+}
+/** Atualiza os sorteios. "hora": 1 vez por hora (potes, horário). "aovivo": a cada minuto, só perto do sorteio. */
+export async function collectDraws(env: Env, now: Date, mode: "hora" | "aovivo"): Promise<string> {
+  const D = db(env);
+  const list = await D.select<Draw>("draws", "select=*&auto=eq.true&status=neq.encerrado");
+  const near = (d: Draw) => !!d.draw_at && now.getTime() > Date.parse(d.draw_at) - 3 * 3600_000 && now.getTime() < Date.parse(d.draw_at) + 5 * 3600_000;
+  const todo = list.filter((d) => mode === "hora" || near(d));
+  const out: string[] = [];
+  for (const d of todo) {
+    try {
+      const pages = await Promise.all(drawPages(d).map(wikiText));
+      const { patch, alerts } = drawStep(d, parseWikiDraw(pages), now);
+      if (near(d) && d.status !== "encerrado") {
+        const lives = await drawLives(env, d, now).catch(() => null);
+        if (lives) { patch.lives = lives; patch.lives_at = now.toISOString(); }
+      }
+      if (Object.keys(patch).length) await D.patch("draws", `id=eq.${encodeURIComponent(d.id)}`, { ...patch, updated_at: now.toISOString() });
+      await D.insertIgnore("alerts", alerts);
+      const g = patch.groups ?? d.groups;
+      out.push(`${d.id}: ${patch.status ?? d.status}, ${count(g)}/32 times${alerts.length ? `, ${alerts.length} aviso(s)` : ""}`);
+    } catch (e) { out.push(`${d.id}: ERRO ${(e as Error).message}`); }
+  }
+  return out.join(" · ") || "nenhum sorteio perto";
 }
 
 // ---------- 6. Avisos de notícias, vídeos e lives ----------
@@ -1789,6 +2069,7 @@ export async function run(env: Env, now = new Date(), opts: { force?: boolean; p
   rep.avisos.push(`Coleta em ${Math.round((Date.now() - t0) / 1000)} s`);
   rep.avisos.push("Lives: " + await refreshLives(env, now).catch((e) => "ERRO " + (e as Error).message));
   if (hourly) { await cleanOld(env, now).then((r) => rep.limpeza = r, (e) => rep.limpeza = "ERRO: " + e.message); }
+  if (hourly) rep.avisos.push("Sorteios: " + await collectDraws(env, now, "hora").catch((e) => "ERRO " + (e as Error).message));
   // avisos (notificações) do que é novo
   try {
     const next = await db(env).select<{ id: number; kickoff_at: string }>("matches",

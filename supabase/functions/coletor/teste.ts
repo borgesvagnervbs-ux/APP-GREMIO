@@ -127,7 +127,7 @@ const soon = new Date(Date.now() + 18 * 60000).toISOString();
   if (u.host === "db.test") {
     if (u.pathname.endsWith("/sources") && (init.method ?? "GET") === "GET") return ok(sources);
     if (u.pathname.endsWith("/matches") && (init.method ?? "GET") === "GET") return ok([]);
-    if (/\/(standings|br_round)$/.test(u.pathname) && (init.method ?? "GET") === "GET") return ok([]);
+    if (/\/(standings|br_round|draws)$/.test(u.pathname) && (init.method ?? "GET") === "GET") return ok([]);
     if (u.pathname.endsWith("/items") && (init.method ?? "GET") === "GET") return ok([{ id: "velha", source_id: "ge", kind: "noticia", published_at: "2018-10-07T17:09:02Z" }]);
     if (init.method === "DELETE") { deletes.push(u.pathname + u.search); return new Response(null, { status: 204 }); }
     if (init.method === "PATCH") { patches.push([u.search, JSON.parse(init.body)]); return new Response(null, { status: 204 }); }
@@ -181,7 +181,7 @@ const mDone = writes.matches.find((m) => m.id === 401841320);
 assert.equal(mDone.round, "Rodada 36"); assert.equal(mDone.referee, "Fulano de Tal");
 assert.equal(writes.matches.find((m) => m.id === 401841334).referee, null);
 assert.ok(patches.some(([q, p]) => q === "?id=eq.401841320" && p.details.events.length === 6), "grava o resumo do jogo");
-assert.deepEqual(deletes.filter((d) => d.includes("matches")), ["/rest/v1/matches?id=not.in.(401841320,401841334)"]);
+assert.deepEqual(deletes.filter((d) => d.includes("matches")), [], "jogos já guardados não somem (só futuros que sumiram da fonte)");
 assert.equal(writes.standings.length, 2);
 assert.equal(writes.standings[1].is_gremio, true); assert.equal(writes.standings[0].is_gremio, false);
 assert.equal(writes.standings[1].goal_diff, 24);

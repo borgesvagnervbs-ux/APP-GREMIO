@@ -4,15 +4,16 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useState, type ReactNode } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Empty, Header, Loading, MatchCard, MatchFilters, s, Section, useLoad } from "../components/ui";
-import { competitionsIn, filterMatches, FINISHED, getMatches, gremioStats, num, type Match, type Scorer, type Where } from "../lib/data";
+import { competitionsIn, filterMatches, FINISHED, getMatches, gremioStats, num, seasonOf, type Match, type Scorer, type Where } from "../lib/data";
 import { useTheme } from "../lib/theme";
 
 export default function Estatisticas() {
   const t = useTheme();
-  const p = useLocalSearchParams<{ comp?: string; where?: string }>();
+  const p = useLocalSearchParams<{ comp?: string; where?: string; temporada?: string }>();
+  const season = Number(p.temporada) || null; // sem temporada: todos os jogos guardados
   const [comp, setComp] = useState(p.comp || "todos");
   const [where, setWhere] = useState<Where>((["todos", "casa", "fora"].includes(p.where ?? "") ? p.where : "todos") as Where);
-  const { data, loading, error, reload } = useLoad<Match[]>(getMatches, [], []);
+  const { data, loading, error, reload } = useLoad<Match[]>(async () => (await getMatches()).filter((m) => !season || seasonOf(m.kickoff_at) === season), [season], []);
   const back = () => (router.canGoBack() ? router.back() : router.replace("/jogos"));
   const close = <Pressable onPress={back} accessibilityRole="button" style={{ paddingVertical: 6, paddingHorizontal: 12, borderRadius: 8, backgroundColor: "#fff" }}>
     <Text style={{ color: "#000", fontSize: 15, fontWeight: "600" }}>Voltar</Text></Pressable>;
@@ -20,7 +21,7 @@ export default function Estatisticas() {
   const comps = competitionsIn(data);
   const list = filterMatches(data, comp, where).filter((m) => FINISHED.includes(m.status));
   const st = gremioStats(list);
-  const scope = `${comp === "todos" ? "Todos os campeonatos" : comp} · ${where === "casa" ? "em casa" : where === "fora" ? "fora de casa" : "casa e fora"}`;
+  const scope = `${season ? `${season} · ` : ""}${comp === "todos" ? "Todos os campeonatos" : comp} · ${where === "casa" ? "em casa" : where === "fora" ? "fora de casa" : "casa e fora"}`;
 
   const card = (children: ReactNode) => <View style={[s.card, { backgroundColor: t.surface, borderColor: t.line, padding: 12 }]}>{children}</View>;
   const tile = (value: string | number, label: string, dark?: boolean) => (

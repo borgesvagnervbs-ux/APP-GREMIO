@@ -38,6 +38,8 @@ export type Standing = {
   competition?: string; grp?: string; goals_for?: number; goals_against?: number;
   /** Tabela ao vivo do Brasileirão: posição na tabela oficial, se está jogando agora e o placar parcial. */
   prev_position?: number | null; live?: boolean; playing?: string | null;
+  /** Temporada da classificação (2026, 2027...). */
+  season?: number | null; updated_at?: string;
 };
 /**
  * Vagas do Brasileirão (temporada 2026 → Libertadores e Sul-Americana 2027). Mudam a cada ano conforme os campeões
@@ -368,6 +370,59 @@ export async function getStandings(): Promise<Standing[]> {
   const rows: Standing[] = !live.error && live.data?.length ? (live.data as Standing[]) : check(await supabase.from("standings").select("*").order("position"));
   return [...rows.map((r) => ({ ...r, competition: "Brasileirão", grp: "" })), ...(groups.error ? [] : (groups.data as Standing[]))];
 }
+
+// ---------- temporadas ----------
+/** Temporada de um jogo: o ano no horário de Brasília. */
+export const seasonOf = (iso: string) => new Date(Date.parse(iso) - 3 * 3600_000).getUTCFullYear();
+/** Ano de uma linha de classificação (as antigas, sem o campo, contam pelo dia em que foram atualizadas). */
+export const standingSeason = (r: Standing) => r.season ?? (r.updated_at ? seasonOf(r.updated_at) : new Date().getFullYear());
+/** Campeonatos que o Grêmio já sabe que vai jogar em cada temporada, antes de a tabela sair (aparecem como "aguardando tabela"). */
+export const SEASON_PLAN: Record<number, Record<string, string>> = {
+  2027: {
+    "Brasileirão": "A CBF ainda não divulgou a tabela do Brasileirão 2027. Assim que sair, os jogos aparecem aqui e você recebe uma notificação.",
+    "Copa do Brasil": "Os clubes que jogam a Libertadores entram mais tarde na Copa do Brasil. Os confrontos do Grêmio em 2027 aparecem aqui assim que a CBF divulgar.",
+    "Libertadores": "Grêmio na fase de grupos (vice da Copa do Brasil 2026). Sorteio dos grupos em 17/03/2027.",
+  },
+};
+/** Temporadas com jogos ou sorteio, da mais nova para a mais antiga. */
+export function seasonsIn(matches: Match[], draws: Draw[] = []): number[] {
+  const set = new Set([...matches.map((m) => seasonOf(m.kickoff_at)), ...draws.map((d) => d.season)]);
+  return [...set].sort((a, b) => b - a);
+}
+/** Temporada que abre na aba Jogos: a do próximo jogo; sem próximo jogo, a mais recente com jogos. */
+export function defaultSeason(matches: Match[], now = Date.now()): number {
+  const n = nextMatch(matches, now);
+  if (n) return seasonOf(n.kickoff_at);
+  const past = matches.filter((m) => Date.parse(m.kickoff_at) <= now);
+  return past.length ? seasonOf(past[past.length - 1].kickoff_at) : new Date(now).getFullYear();
+}
+
+// ---------- sorteios (Libertadores) ----------
+export type DrawTeam = { name: string; country: string | null; pot?: number | null; note?: string | null };
+export type DrawEvent = { at: string; kind: "inicio" | "time" | "grupo_gremio" | "fim" | "potes" | "horario"; text: string; team?: string; grp?: string; pot?: number | null; gremio?: boolean };
+export type DrawLive = { id: string; title: string; channel: string; status: "live" | "upcoming"; starts_at?: string | null; thumb?: string | null };
+export type Draw = {
+  id: string; competition: string; season: number; stage: string; title: string; draw_at: string | null; draw_at_confirmed: boolean; place: string | null;
+  status: "previsto" | "ao_vivo" | "encerrado"; pots_status: "projecao" | "oficial"; pots: { pot: number; teams: DrawTeam[] }[];
+  groups: Record<string, DrawTeam[]>; events: DrawEvent[]; lives: DrawLive[]; source: string | null; source_url: string | null; updated_at: string;
+};
+export async function getDraws(): Promise<Draw[]> {
+  const r = await supabase.from("draws").select("*").order("draw_at");
+  return r.error ? [] : (r.data as Draw[]); // tabela ainda não criada: o app segue sem sorteios
+}
+/** Dia do sorteio (de 3 h antes até 5 h depois) ou sorteio acontecendo: a tela se atualiza a cada 20 segundos. */
+export const drawIsNear = (d: Draw, now = Date.now()) =>
+  d.status === "ao_vivo" || (!!d.draw_at && d.status !== "encerrado" && now > Date.parse(d.draw_at) - 3 * 3600_000 && now < Date.parse(d.draw_at) + 5 * 3600_000);
+/** Lives do dia do sorteio: as dos canais do app que falam do sorteio, mais as encontradas no YouTube. */
+export async function getDrawLives(d: Draw): Promise<{ items: Item[]; found: DrawLive[] }> {
+  const r = await supabase.from("items").select("*").eq("kind", "live").in("live_status", ["live", "upcoming"]).order("live_starts_at", { ascending: true }).limit(60);
+  const items = ((r.data ?? []) as Item[]).filter((i) => /sorteio/i.test(i.title) && /libertadores|conmebol/i.test(i.title + " " + d.competition));
+  const have = new Set(items.map((i) => ytId(i)));
+  return { items, found: (d.lives ?? []).filter((l) => !have.has(l.id)) };
+}
+/** Sigla do país em português. */
+export const COUNTRY_PT: Record<string, string> = { BRA: "Brasil", ARG: "Argentina", URU: "Uruguai", PAR: "Paraguai", CHI: "Chile", COL: "Colômbia",
+  ECU: "Equador", PER: "Peru", BOL: "Bolívia", VEN: "Venezuela" };
 
 /** Como o Grêmio aparece em cada campeonato: tabela (pontos corridos), classificação (grupos) ou mata-mata. */
 export type CompView = "tabela" | "fase" | "agenda" | "resultados";
