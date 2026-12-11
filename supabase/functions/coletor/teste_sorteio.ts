@@ -2,7 +2,7 @@
 // Os textos imitam a Wikipédia em inglês (formato real da Libertadores 2026).
 // Rodar: node --experimental-strip-types teste_sorteio.ts
 import assert from "node:assert/strict";
-import { drawStep, newTableAlerts, parseDrawWhen, parseWikiDraw, parseWikiGroups, parseWikiPots, seasonOf, seasonsToFetch, staleMatchIds, standingsSeason, wikiTeams,
+import { crestKey, standingsSig, drawStep, newTableAlerts, parseDrawWhen, parseWikiDraw, parseWikiGroups, parseWikiPots, seasonOf, seasonsToFetch, staleMatchIds, standingsSeason, wikiTeams,
   type Draw } from "./index.ts";
 
 // ---------- 1) temporadas ----------
@@ -176,4 +176,7 @@ assert.equal(st.patch.groups, undefined);
 st = drawStep(d, parseWikiDraw([tpl([PAL, ALI, BAH, CAR], [LIV, GRE, BOL, MAC]), "", POTS]), new Date("2027-03-18T04:30:00Z"));
 assert.equal(st.patch.status, "encerrado");
 console.log("  linha do tempo:", [...(st.patch.events ?? [])].map((e) => e.text).join(" | "));
+// logo da Libertadores copiada para o Storage; classificação repetida pela ESPN em dois anos é guardada uma vez só
+assert.equal(crestKey("https://a.espncdn.com/i/leaguelogos/soccer/500/58.png"), "espn-liga-58.png");
+assert.equal(standingsSig([{ grp: "Grupo A", team: "Grêmio" }, { grp: "Grupo B", team: "Internacional" }]), standingsSig([{ grp: "Grupo B", team: "Internacional" }, { grp: "Grupo A", team: "Grêmio" }]));
 console.log("OK: temporadas novas e sorteio");
